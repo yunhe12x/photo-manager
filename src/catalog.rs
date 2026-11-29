@@ -9,6 +9,8 @@ use chrono::{SecondsFormat, Utc};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::ranking::{Ranking, RankingView};
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const STATE_DIR: &str = ".photo-manager";
 
@@ -219,6 +221,8 @@ struct ReviewEntry {
 pub struct Review {
     schema_version: u32,
     decisions: BTreeMap<String, ReviewEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rankings: BTreeMap<String, Ranking>,
 }
 
 impl Review {
@@ -226,6 +230,7 @@ impl Review {
         let review = read_json::<Self>(path)?.unwrap_or_else(|| Self {
             schema_version: SCHEMA_VERSION,
             decisions: BTreeMap::new(),
+            rankings: BTreeMap::new(),
         });
         check_version(review.schema_version, path)?;
         Ok(review)
@@ -239,23 +244,44 @@ impl Review {
     }
 
     pub fn update(state_dir: &Path, photo: &Photo, decision: Decision) -> Result<()> {
+        Self::edit(state_dir, |review| {
+            if decision == Decision::Pending {
+                review.decisions.remove(&photo.path);
+            } else {
+                review.decisions.insert(
+                    photo.path.clone(),
+                    ReviewEntry {
+                        decision,
+                        content_blake3: photo.content_blake3.clone(),
+                        updated_at: now(),
+                    },
+                );
+            }
+            Some(())
+        })?;
+        Ok(())
+    }
+
+    pub fn ranking(&self, group_id: &str, eligible: &[&Photo]) -> RankingView {
+        self.rankings.get(group_id).map_or_else(
+            || Ranking::default().view(eligible),
+            |ranking| ranking.view(eligible),
+        )
+    }
+
+    pub fn edit<T>(
+        state_dir: &Path,
+        change: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Result<Option<T>> {
         let lock = lock_file(&state_dir.join("review.lock"))?;
         lock.lock()?;
         let path = state_dir.join("review.json");
         let mut review = Self::read(&path)?;
-        if decision == Decision::Pending {
-            review.decisions.remove(&photo.path);
-        } else {
-            review.decisions.insert(
-                photo.path.clone(),
-                ReviewEntry {
-                    decision,
-                    content_blake3: photo.content_blake3.clone(),
-                    updated_at: now(),
-                },
-            );
+        let result = change(&mut review);
+        if result.is_some() {
+            write_json(&path, &review, true)?;
         }
-        write_json(&path, &review, true)
+        Ok(result)
     }
 }
 
@@ -272,6 +298,7 @@ struct ExportRow<'a> {
     group_id: &'a str,
     content_blake3: &'a str,
     captured_at: Option<&'a str>,
+    scene_rank: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -298,6 +325,30 @@ pub fn export(
                 .map(|member| (member.photo_id.as_str(), group.id.as_str()))
         })
         .collect();
+    let photos_by_id: HashMap<_, _> = catalog
+        .photos
+        .iter()
+        .map(|photo| (photo.id.as_str(), photo))
+        .collect();
+    let mut ranks = HashMap::new();
+    for group in &catalog.groups {
+        let eligible: Vec<_> = group
+            .members
+            .iter()
+            .map(|member| photos_by_id[member.photo_id.as_str()])
+            .filter(|photo| review.decision(photo) != Decision::Reject)
+            .collect();
+        let ranking = review.ranking(&group.id, &eligible);
+        if ranking.pair.is_none() {
+            ranks.extend(
+                ranking
+                    .order
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, id)| (id, index + 1)),
+            );
+        }
+    }
     let rows = catalog.photos.iter().filter_map(|photo| {
         let decision = review.decision(photo);
         if filter.is_some_and(|filter| filter != decision) {
@@ -313,6 +364,7 @@ pub fn export(
                 .captured_at
                 .as_ref()
                 .map(|time| time.value.as_str()),
+            scene_rank: ranks.get(&photo.id).copied(),
         })
     });
     match format {
@@ -326,6 +378,7 @@ pub fn export(
                 "group_id",
                 "content_blake3",
                 "captured_at",
+                "scene_rank",
             ])?;
             for row in rows {
                 // An explicit relative prefix also makes names beginning with '=' safe in spreadsheets.

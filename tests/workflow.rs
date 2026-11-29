@@ -257,3 +257,118 @@ fn reads_exif_capture_time_and_applies_portrait_orientation() {
     let preview = image::load_from_memory(&preview).unwrap();
     assert_eq!((preview.width(), preview.height()), (210, 320));
 }
+
+#[test]
+fn scene_ranking_resumes_and_exports_a_strict_order() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("shoot");
+    let state = folder.path().join("records");
+    fs::create_dir(&root).unwrap();
+    let first = root.join("IMG_20261129_150001.jpg");
+    scene(&first, 0);
+    for number in 2..=5 {
+        fs::copy(
+            &first,
+            root.join(format!("IMG_20261129_1500{number:02}.jpg")),
+        )
+        .unwrap();
+    }
+    run(&mut command("scan", &root, &state));
+    let catalog = read_json(&state.join("catalog.json"));
+    let group = &catalog["groups"][0];
+    let members = group["members"].as_array().unwrap();
+    assert_eq!(members.len(), 5);
+    let preferred: Vec<_> = [3, 0, 4, 1, 2]
+        .into_iter()
+        .map(|index| members[index]["photo_id"].as_str().unwrap())
+        .collect();
+    let endpoint = format!("api/ranking/{}", group["id"].as_str().unwrap());
+
+    let get = |server: &ReviewServer| {
+        let (status, body) = server.request("GET", &endpoint, "");
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    let vote_for = |ranking: &Value| {
+        let left = ranking["pair"]["left"].as_str().unwrap();
+        let right = ranking["pair"]["right"].as_str().unwrap();
+        let winner = preferred
+            .iter()
+            .find(|&&id| id == left || id == right)
+            .unwrap();
+        serde_json::json!({
+            "action": "compare", "revision": ranking["revision"], "left": left,
+            "right": right, "winner": winner,
+        })
+        .to_string()
+    };
+    let finish = |server: &ReviewServer| {
+        for _ in 0..9 {
+            let ranking = get(server);
+            if ranking["pair"].is_null() {
+                return ranking;
+            }
+            assert_eq!(server.request("PUT", &endpoint, &vote_for(&ranking)).0, 200);
+        }
+        panic!("ranking did not finish within the binary insertion comparison bound");
+    };
+
+    let server = ReviewServer::start(&root, &state);
+    let vote = vote_for(&get(&server));
+    assert_eq!(server.request("PUT", &endpoint, &vote).0, 200);
+    assert_eq!(server.request("PUT", &endpoint, &vote).0, 412);
+    let saved = get(&server);
+    drop(server);
+
+    let server = ReviewServer::start(&root, &state);
+    assert_eq!(get(&server), saved);
+    let completed = finish(&server);
+    assert_eq!(completed["order"], serde_json::json!(preferred));
+    let undo = serde_json::json!({"action": "undo", "revision": completed["revision"]}).to_string();
+    assert_eq!(server.request("PUT", &endpoint, &undo).0, 200);
+    assert!(!get(&server)["pair"].is_null());
+    assert_eq!(finish(&server)["order"], completed["order"]);
+
+    let rejected = preferred[1];
+    let decision_endpoint = format!("api/decision/{rejected}");
+    assert_eq!(
+        server
+            .request("PUT", &decision_endpoint, r#"{"decision":"reject"}"#)
+            .0,
+        200
+    );
+    let survivors = finish(&server);
+    let expected: Vec<_> = preferred
+        .iter()
+        .copied()
+        .filter(|&id| id != rejected)
+        .collect();
+    assert_eq!(survivors["order"], serde_json::json!(expected));
+    let (status, body) = server.request("GET", "api/export/json", "");
+    assert_eq!(status, 200);
+    let exported = serde_json::from_slice::<Value>(&body).unwrap();
+    let photos = catalog["photos"].as_array().unwrap();
+    for row in exported["photos"].as_array().unwrap() {
+        let photo = photos
+            .iter()
+            .find(|photo| photo["path"] == row["path"])
+            .unwrap();
+        let id = photo["id"].as_str().unwrap();
+        let rank = expected
+            .iter()
+            .position(|&candidate| candidate == id)
+            .map(|index| index + 1);
+        assert_eq!(row["scene_rank"], serde_json::json!(rank));
+        assert_eq!(
+            row["decision"],
+            if id == rejected { "reject" } else { "pending" }
+        );
+    }
+    assert_eq!(
+        server
+            .request("PUT", &decision_endpoint, r#"{"decision":"pending"}"#)
+            .0,
+        200
+    );
+    assert_eq!(get(&server)["order"], completed["order"]);
+}

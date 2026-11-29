@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
 
-use crate::catalog::{self, Catalog, Decision, ExportFormat, Photo, Review};
+use crate::catalog::{self, Catalog, Decision, ExportFormat, Photo, Review, SceneGroup};
+use crate::ranking::{RankAction, RankingView};
 use crate::scan::Plan;
 
 struct App {
@@ -56,6 +57,35 @@ impl App {
     fn photo(&self, id: &str) -> ApiResult<&Photo> {
         let index = self.photo_indexes.get(id).ok_or_else(ApiError::not_found)?;
         Ok(&self.catalog.photos[*index])
+    }
+
+    fn group(&self, id: &str) -> ApiResult<&SceneGroup> {
+        self.catalog
+            .groups
+            .iter()
+            .find(|group| group.id == id)
+            .ok_or_else(ApiError::not_found)
+    }
+
+    fn eligible<'a>(&'a self, group: &SceneGroup, review: &Review) -> Vec<&'a Photo> {
+        group
+            .members
+            .iter()
+            .map(|member| &self.catalog.photos[self.photo_indexes[&member.photo_id]])
+            .filter(|photo| review.decision(photo) != Decision::Reject)
+            .collect()
+    }
+
+    fn ensure_current(&self, photo: &Photo) -> ApiResult<()> {
+        catalog::open_current_photo(&self.plan.root, photo)
+            .map(|_| ())
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::CONFLICT,
+                    "The photo changed or is unavailable. Rescan the plan before reviewing it."
+                        .to_owned(),
+                )
+            })
     }
 }
 
@@ -107,6 +137,10 @@ pub async fn serve(plan: Plan, catalog: Catalog, port: u16, open: bool) -> Resul
         )
         .route(&format!("{prefix}/api/state"), get(state))
         .route(&format!("{prefix}/api/decision/{{id}}"), put(update))
+        .route(
+            &format!("{prefix}/api/ranking/{{id}}"),
+            get(ranking).put(update_ranking),
+        )
         .route(&format!("{prefix}/api/export/{{format}}"), get(export))
         .route(&format!("{prefix}/media/{{id}}/{{kind}}"), get(media))
         .with_state(app)
@@ -211,17 +245,55 @@ async fn update(
     Path(id): Path<String>,
     Json(change): Json<Change>,
 ) -> ApiResult<Json<Change>> {
-    let photo = app.photo(&id)?.clone();
     tokio::task::spawn_blocking(move || {
-        catalog::open_current_photo(&app.plan.root, &photo).map_err(|_| {
-            ApiError(
-                StatusCode::CONFLICT,
-                "The photo changed or is unavailable. Rescan the plan before reviewing it."
-                    .to_owned(),
-            )
-        })?;
-        Review::update(&app.plan.state, &photo, change.decision).map_err(ApiError::internal)?;
+        let photo = app.photo(&id)?;
+        app.ensure_current(photo)?;
+        Review::update(&app.plan.state, photo, change.decision).map_err(ApiError::internal)?;
         Ok(Json(change))
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
+async fn ranking(State(app): AppState, Path(id): Path<String>) -> ApiResult<Json<RankingView>> {
+    tokio::task::spawn_blocking(move || {
+        let group = app.group(&id)?;
+        let review =
+            Review::read(&app.plan.state.join("review.json")).map_err(ApiError::internal)?;
+        Ok(Json(
+            review.ranking(&group.id, &app.eligible(group, &review)),
+        ))
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
+async fn update_ranking(
+    State(app): AppState,
+    Path(id): Path<String>,
+    Json(action): Json<RankAction>,
+) -> ApiResult<Json<RankingView>> {
+    tokio::task::spawn_blocking(move || {
+        let group = app.group(&id)?;
+        if let RankAction::Compare { left, right, .. } = &action {
+            app.ensure_current(app.photo(left)?)?;
+            app.ensure_current(app.photo(right)?)?;
+        }
+        let ranking = Review::edit(&app.plan.state, |review| {
+            let eligible = app.eligible(group, review);
+            review
+                .rankings
+                .entry(id)
+                .or_default()
+                .apply(&eligible, action)
+        })
+        .map_err(ApiError::internal)?;
+        ranking.map(Json).ok_or_else(|| {
+            ApiError(
+                StatusCode::PRECONDITION_FAILED,
+                "The comparison has changed. Load the current scene ranking.".to_owned(),
+            )
+        })
     })
     .await
     .map_err(ApiError::internal)?

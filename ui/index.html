@@ -75,15 +75,33 @@
               </div>
             </div>
           </div>
-          <div id="comparison" class="comparison" aria-label="当前对比的照片"></div>
+          <div class="workflow">
+            <div id="review-mode" class="segmented" role="group" aria-label="筛选模式">
+              <button type="button" data-mode="queue" aria-pressed="true">队列</button>
+              <button type="button" data-mode="stack" aria-pressed="false">栈</button>
+              <button type="button" data-mode="rank" aria-pressed="false">场景排位</button>
+            </div>
+            <div id="workflow-status" role="status"></div>
+          </div>
+          <div class="compare-area">
+            <div id="comparison" class="comparison" aria-label="当前对比的照片"></div>
+            <p id="empty-comparison" class="empty" hidden></p>
+          </div>
           <div class="decision-bar">
-            <div class="decision-actions" aria-label="筛选选中的照片">
+            <div id="decision-actions" class="decision-actions" aria-label="筛选选中的照片">
               <button id="keep" class="keep-button" type="button"><kbd>1</kbd> 保留</button>
               <button id="reject" type="button"><kbd>2</kbd> 淘汰</button>
               <button id="pending" type="button"><kbd>0</kbd> 撤回</button>
             </div>
+            <div id="rank-actions" class="decision-actions" aria-label="选择本轮更好的照片" hidden>
+              <button id="rank-left" type="button"><kbd>←</kbd> 左图更好</button>
+              <button id="rank-right" type="button"><kbd>→</kbd> 右图更好</button>
+              <button id="rank-undo" type="button"><kbd>0</kbd> 撤销上一步</button>
+            </div>
             <div class="review-actions">
               <button id="pin" type="button">设为左侧</button>
+              <button id="review-back" type="button" hidden>返回待筛</button>
+              <button id="rank-retry" type="button" hidden>重新读取排位</button>
               <span id="save-status" role="status"></span>
             </div>
           </div>
@@ -106,7 +124,7 @@
       </figcaption>
     </figure>
   </template>
-  <footer id="shortcuts" hidden><span><kbd>←</kbd> <kbd>→</kbd> 切换照片</span><span><kbd>↑</kbd> <kbd>↓</kbd> 切换场景</span></footer>
+  <footer id="shortcuts" hidden><span id="horizontal-shortcut"><kbd>←</kbd> <kbd>→</kbd> 切换照片</span><span id="rank-shortcut" hidden><kbd>←</kbd> <kbd>→</kbd> 选择较好照片</span><span><kbd>↑</kbd> <kbd>↓</kbd> 切换场景</span></footer>
   <dialog id="export-dialog">
     <form method="dialog" class="modal">
       <h2>导出筛选记录</h2>

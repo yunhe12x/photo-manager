@@ -2,6 +2,7 @@ mod catalog;
 mod cluster;
 mod inference;
 mod photo;
+mod ranking;
 mod scan;
 mod server;
 

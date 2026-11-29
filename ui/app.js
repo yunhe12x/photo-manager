@@ -12,9 +12,14 @@ const view = {
   originals: new Set(),
   visibleGroups: [],
   scene: null,
+  mode: "queue",
   layout: 2,
   slots: [],
   active: null,
+  inspect: null,
+  ranking: null,
+  rankingLoad: 0,
+  rankingError: false,
   scope: "multi",
   listLimit: pageSize,
   exactSize: false,
@@ -148,43 +153,141 @@ function renderScenes(reveal = false) {
 
 function selectScene(scene) {
   view.scene = scene;
-  view.slots = scene ? [scene.recommended_id] : [];
-  view.active = null;
-  view.pan = { x: 0, y: 0 };
-  view.lensPointer = null;
   byId("no-scene").hidden = !!scene;
   byId("review-content").hidden = !scene;
   renderScenes(true);
-  if (!scene) return;
-  fillSlots();
-  view.active = view.slots[1] ?? view.slots[0];
+  if (!scene) {
+    byId("filmstrip").replaceChildren();
+    resetComparison();
+    renderPanes();
+    return;
+  }
   byId("scene-title").textContent = scene.members.length === 1 ? "单张照片" : `同场景 · ${number.format(scene.members.length)} 张`;
   byId("scene-date").textContent = captureDate(view.photos.get(scene.reference_id));
-  renderPanes();
-  renderFilmstrip();
+  setMode(view.mode);
 }
 
-function fillSlots() {
-  const remaining = view.scene.members.map(({ photo_id }) => photo_id).filter((id) => !view.slots.includes(id));
-  const pending = remaining.filter((id) => decisionFor(id) === "pending");
-  const reviewed = remaining.filter((id) => decisionFor(id) !== "pending");
-  view.slots.push(...pending.concat(reviewed).slice(0, view.layout - view.slots.length));
+function resetComparison() {
+  view.slots = [];
+  view.active = null;
+  view.inspect = null;
+  view.ranking = null;
+  view.rankingError = false;
+  view.rankingLoad++;
+  view.pan = { x: 0, y: 0 };
+  view.lensPointer = null;
+}
+
+function setMode(mode) {
+  view.mode = mode;
+  resetComparison();
+  setStatus("");
+  if (mode === "rank") {
+    loadRanking();
+  } else {
+    fillSlots();
+    view.active = view.slots[0] ?? null;
+    renderPanes();
+    renderFilmstrip();
+  }
+}
+
+function pendingInOrder() {
+  const pending = view.scene?.members.map(({ photo_id }) => photo_id)
+    .filter((id) => decisionFor(id) === "pending") ?? [];
+  return view.mode === "stack" ? pending.reverse() : pending;
+}
+
+function availableAfter(id) {
+  const timeline = view.scene.members.map(({ photo_id }) => photo_id);
+  if (view.mode === "stack") timeline.reverse();
+  const start = timeline.indexOf(id) + 1;
+  return timeline.slice(start).concat(timeline.slice(0, start))
+    .filter((candidate) => decisionFor(candidate) === "pending" && !view.slots.includes(candidate));
+}
+
+function fillSlots(after = null) {
+  view.slots.push(...availableAfter(after).slice(0, view.layout - view.slots.length));
+}
+
+function advanceAfterDecision(id) {
+  const position = view.slots.indexOf(id);
+  const returning = view.inspect === id;
+  if (returning) view.inspect = null;
+  if (position >= 0 && decisionFor(id) !== "pending") {
+    const replacement = availableAfter(id)[0];
+    if (replacement) view.slots[position] = replacement;
+    else view.slots.splice(position, 1);
+  }
+  fillSlots(id);
+  const shown = displayedIds();
+  if (!shown.includes(view.active)) {
+    view.active = shown[Math.min(Math.max(position, 0), shown.length - 1)] ?? null;
+  }
+  view.lensPointer = null;
+  if (returning && decisionFor(id) === "pending") selectPhoto(id, true);
+  else renderPanes();
 }
 
 function setLayout(layout) {
   view.layout = layout;
   if (view.slots.length > layout) {
+    const keepActive = view.slots.includes(view.active);
     view.slots.length = layout;
-    if (!view.slots.includes(view.active)) view.slots[layout - 1] = view.active;
+    if (keepActive && !view.slots.includes(view.active)) view.slots[layout - 1] = view.active;
   }
   fillSlots();
   view.lensPointer = null;
   renderPanes();
 }
 
+function displayedIds() {
+  if (view.mode !== "rank") return view.inspect ? [view.inspect] : view.slots;
+  const ranking = view.ranking;
+  if (!ranking) return [];
+  if (ranking.pair) return [ranking.pair.left, ranking.pair.right];
+  const index = ranking.order.indexOf(view.active);
+  return index > 1 ? [ranking.order[0], view.active] : ranking.order.slice(0, 2);
+}
+
+function renderWorkflow(shown) {
+  const isRanking = view.mode === "rank";
+  const ranking = view.ranking;
+  const pending = pendingInOrder().length;
+  let status;
+  let empty;
+  if (isRanking) {
+    status = ranking?.pair ? `已定位 ${ranking.order.length} / ${ranking.total} 张 · 选择更好的照片`
+      : ranking?.total ? `排位完成 · 第 1 至 ${ranking.total} 名` : "";
+    empty = view.rankingError ? "无法读取场景排位。"
+      : ranking?.total === 0 ? "本场景没有可排位的照片。" : "正在读取排位…";
+  } else {
+    const direction = view.mode === "stack" ? "后拍的先筛" : "先拍的先筛";
+    status = view.inspect ? "复查已筛照片" : `${pending} 张待筛 · ${direction}`;
+    empty = "本场景待筛已完成。点击下方缩略图可复查。";
+  }
+  byId("workflow-status").textContent = status;
+  byId("comparison").hidden = !shown.length;
+  byId("empty-comparison").hidden = !!shown.length;
+  byId("empty-comparison").textContent = empty;
+  byId("layout").hidden = isRanking;
+  byId("decision-actions").hidden = isRanking;
+  byId("rank-actions").hidden = !isRanking;
+  byId("pin").hidden = isRanking || !!view.inspect;
+  byId("review-back").hidden = !view.inspect;
+  byId("rank-retry").hidden = !isRanking || !view.rankingError;
+  byId("horizontal-shortcut").hidden = isRanking && !!ranking?.pair;
+  byId("rank-shortcut").hidden = !isRanking || !ranking?.pair;
+  for (const button of byId("review-mode").children) {
+    button.setAttribute("aria-pressed", String(button.dataset.mode === view.mode));
+  }
+}
+
 function renderPanes() {
+  const shown = displayedIds();
+  renderWorkflow(shown);
   for (const [index, pane] of panes.entries()) {
-    pane.id = view.slots[index] ?? null;
+    pane.id = shown[index] ?? null;
     pane.figure.hidden = !pane.id;
     if (!pane.id) {
       pane.image.removeAttribute("src");
@@ -206,7 +309,7 @@ function renderPanes() {
       pane.image.src = url;
     }
   }
-  byId("comparison").dataset.count = view.slots.length;
+  byId("comparison").dataset.count = shown.length;
   for (const button of byId("layout").children) {
     button.setAttribute("aria-pressed", String(Number(button.dataset.layout) === view.layout));
   }
@@ -223,7 +326,14 @@ function renderFilmstrip() {
   const scroll = strip.scrollLeft;
   const focused = strip.contains(document.activeElement) ? document.activeElement.dataset.photo : null;
   const thumbnails = document.createDocumentFragment();
-  for (const member of view.scene.members) {
+  let members = view.scene.members;
+  if (view.mode === "rank" && view.ranking && !view.ranking.pair) {
+    const memberById = new Map(members.map((member) => [member.photo_id, member]));
+    const ranked = new Set(view.ranking.order);
+    members = view.ranking.order.map((id) => memberById.get(id))
+      .concat(members.filter(({ photo_id }) => !ranked.has(photo_id)));
+  }
+  for (const member of members) {
     const id = member.photo_id;
     const photo = view.photos.get(id);
     const tile = create("button", "film-item");
@@ -234,7 +344,7 @@ function renderFilmstrip() {
     tile.title = `${photo.path}\n${photoDetails(photo)}\n与分组参考相似度 ${similarity}%`;
     const preview = create("span", "film-preview");
     preview.append(thumbnail(id), create("span", "slot"));
-    tile.append(preview, create("span", "decision-tag"));
+    tile.append(preview, create("span", "decision-tag"), create("span", "rank-tag"));
     tile.addEventListener("click", () => selectPhoto(id));
     thumbnails.append(tile);
   }
@@ -245,6 +355,9 @@ function renderFilmstrip() {
 }
 
 function renderSelection() {
+  const shown = displayedIds();
+  const ranking = view.mode === "rank" ? view.ranking : null;
+  const ranks = new Map(ranking && !ranking.pair ? ranking.order.map((id, index) => [id, index + 1]) : []);
   for (const pane of panes) {
     if (!pane.id) continue;
     pane.figure.classList.toggle("is-active", pane.id === view.active);
@@ -255,28 +368,41 @@ function renderSelection() {
   for (const tile of byId("filmstrip").children) {
     const id = tile.dataset.photo;
     const decision = decisionFor(id);
-    const index = view.slots.indexOf(id);
+    const index = shown.indexOf(id);
+    const rank = ranks.get(id);
     tile.classList.toggle("is-active", id === view.active);
     tile.classList.toggle("in-comparison", index >= 0);
     tile.dataset.decision = decision;
     tile.setAttribute("aria-current", String(id === view.active));
-    tile.setAttribute("aria-label", `${view.photos.get(id).path} · ${decisions[decision]}${index < 0 ? "" : ` · 对比位置 ${index + 1}`}`);
+    tile.setAttribute("aria-disabled", String(view.mode === "rank" && index < 0 && !rank));
+    tile.setAttribute("aria-label", `${view.photos.get(id).path} · ${decisions[decision]}${index < 0 ? "" : ` · 对比位置 ${index + 1}`}${rank ? ` · 第 ${rank} 名` : ""}`);
     const slot = tile.querySelector(".slot");
     slot.hidden = index < 0;
     slot.textContent = index + 1;
     tile.querySelector(".decision-tag").textContent = decisionText(decision);
+    const label = tile.querySelector(".rank-tag");
+    label.hidden = !rank;
+    label.textContent = rank ? `第 ${rank} 名` : "";
   }
   for (const status of Object.keys(decisions)) {
     const button = byId(status);
     button.disabled = !view.active || view.saving || decisionFor(view.active) === status;
   }
   byId("pin").disabled = !view.active || view.active === view.slots[0];
+  byId("rank-left").disabled = view.saving || !ranking?.pair;
+  byId("rank-right").disabled = view.saving || !ranking?.pair;
+  byId("rank-undo").disabled = view.saving || !ranking?.can_undo;
 }
 
 function selectPhoto(id, reveal = false) {
-  if (!view.slots.includes(id)) {
-    const index = Math.max(1, view.slots.indexOf(view.active));
-    view.slots[index] = id;
+  if (view.mode === "rank") {
+    if (!(view.ranking?.pair ? displayedIds() : view.ranking?.order)?.includes(id)) return;
+  } else {
+    view.inspect = decisionFor(id) === "pending" ? null : id;
+    if (!view.inspect && !view.slots.includes(id)) {
+      const index = Math.max(0, view.slots.indexOf(view.active));
+      view.slots[index] = id;
+    }
     view.lensPointer = null;
   }
   view.active = id;
@@ -434,7 +560,8 @@ function wireStage(pane, observer) {
 
 async function save(decision) {
   const id = view.active;
-  if (!id || view.saving || decisionFor(id) === decision) return;
+  if (view.mode === "rank" || !id || view.saving || decisionFor(id) === decision) return;
+  const scene = view.scene;
   view.saving = true;
   setStatus("正在保存…");
   renderSelection();
@@ -450,9 +577,84 @@ async function save(decision) {
     else view.decisions.set(id, decision);
     updateProgress();
     updateFilter();
-    setStatus("已保存");
+    if (view.scene === scene) {
+      if (view.mode === "rank") loadRanking();
+      else advanceAfterDecision(id);
+      setStatus("已保存");
+    }
   } catch (error) {
     setStatus(error.message, true);
+  } finally {
+    view.saving = false;
+    renderSelection();
+  }
+}
+
+function showRanking(ranking) {
+  view.ranking = ranking;
+  view.active = ranking?.pair?.right ?? ranking?.order[0] ?? null;
+  view.lensPointer = null;
+  renderPanes();
+  renderFilmstrip();
+}
+
+async function loadRanking() {
+  if (view.mode !== "rank" || !view.scene) return;
+  const scene = view.scene;
+  const request = ++view.rankingLoad;
+  view.rankingError = false;
+  showRanking(null);
+  try {
+    const response = await fetch(`api/ranking/${scene.id}`);
+    if (!response.ok) throw new Error("无法读取场景排位。");
+    const ranking = await response.json();
+    if (request === view.rankingLoad) showRanking(ranking);
+  } catch {
+    if (request === view.rankingLoad) {
+      view.rankingError = true;
+      renderPanes();
+    }
+  }
+}
+
+async function submitRanking(side) {
+  const ranking = view.ranking;
+  if (view.mode !== "rank" || !ranking || view.saving) return;
+  const pair = ranking.pair;
+  const undo = side === "undo";
+  if (undo ? !ranking.can_undo : !pair) return;
+  const revision = ranking.revision;
+  const change = undo ? { action: "undo", revision }
+    : { action: "compare", revision, ...pair, winner: pair[side] };
+  const scene = view.scene;
+  const request = view.rankingLoad;
+  view.saving = true;
+  setStatus("正在保存…");
+  renderSelection();
+  try {
+    const response = await fetch(`api/ranking/${scene.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(change),
+    });
+    if (response.status === 412) {
+      if (request === view.rankingLoad) {
+        setStatus("此场景有更新，已重新读取排位。");
+        await loadRanking();
+      }
+      return;
+    }
+    if (response.status === 409) throw new Error("照片已变更或无法访问，请重新扫描。");
+    if (!response.ok) throw new Error("保存排位失败，请检查记录目录。");
+    const updated = await response.json();
+    if (request === view.rankingLoad) {
+      showRanking(updated);
+      setStatus(undo ? "已撤销上一步" : "已保存本轮");
+    } else if (view.mode === "rank" && view.scene === scene) {
+      await loadRanking();
+    }
+  } catch (error) {
+    if (request === view.rankingLoad) setStatus(error.message, true);
   } finally {
     view.saving = false;
     renderSelection();
@@ -478,6 +680,21 @@ function wireControls() {
   for (const button of byId("layout").children) {
     button.addEventListener("click", () => setLayout(Number(button.dataset.layout)));
   }
+  for (const button of byId("review-mode").children) {
+    button.addEventListener("click", () => {
+      if (button.dataset.mode !== view.mode) setMode(button.dataset.mode);
+    });
+  }
+  for (const action of ["left", "right", "undo"]) {
+    byId(`rank-${action}`).addEventListener("click", () => submitRanking(action));
+  }
+  byId("rank-retry").addEventListener("click", loadRanking);
+  byId("review-back").addEventListener("click", () => {
+    view.inspect = null;
+    view.active = view.slots[0] ?? null;
+    view.lensPointer = null;
+    renderPanes();
+  });
   byId("lens").addEventListener("click", () => setLens(!view.lensEnabled));
   byId("lens-power").addEventListener("change", (event) => {
     view.lensPower = Number(event.target.value);
@@ -523,15 +740,23 @@ function wireControls() {
     const marking = { "1": "keep", "2": "reject", "0": "pending" };
     if (marking[key]) {
       event.preventDefault();
-      if (!event.repeat) save(marking[key]);
+      if (!event.repeat) {
+        if (view.mode !== "rank") save(marking[key]);
+        else if (key === "0") submitRanking("undo");
+      }
     } else if (key.toLowerCase() === "m") {
       if (!event.repeat) setLens(!view.lensEnabled);
     } else if (key === "ArrowLeft" || key === "ArrowRight") {
       event.preventDefault();
-      const members = view.scene.members;
-      const active = members.findIndex(({ photo_id }) => photo_id === view.active);
-      const next = members[active + (key === "ArrowRight" ? 1 : -1)];
-      if (next) selectPhoto(next.photo_id, true);
+      const right = key === "ArrowRight";
+      if (view.mode === "rank" && view.ranking?.pair) {
+        if (!event.repeat) submitRanking(right ? "right" : "left");
+      } else {
+        const photos = view.mode === "rank" ? (view.ranking?.order ?? []) : pendingInOrder();
+        const active = photos.indexOf(view.active);
+        const next = active < 0 ? photos[0] : photos[active + (right ? 1 : -1)];
+        if (next) selectPhoto(next, true);
+      }
     } else if (key === "ArrowUp" || key === "ArrowDown") {
       event.preventDefault();
       const index = view.visibleGroups.indexOf(view.scene);
