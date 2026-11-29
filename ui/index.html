@@ -55,29 +55,27 @@
               <p id="scene-date"></p>
             </div>
             <div class="view-controls">
+              <div class="segmented" id="layout" role="group" aria-label="对比布局">
+                <button type="button" data-layout="2" aria-pressed="true">双图</button>
+                <button type="button" data-layout="4" aria-pressed="false">四图</button>
+                <button type="button" data-layout="6" aria-pressed="false">六图</button>
+              </div>
               <div class="segmented" aria-label="查看尺寸">
                 <button id="fit" type="button" aria-pressed="true">适合窗口</button>
                 <button id="actual" type="button" aria-pressed="false">100%</button>
               </div>
               <button id="original" type="button" aria-pressed="false">原图</button>
+              <div class="segmented lens-controls">
+                <button id="lens" type="button" aria-pressed="false" title="联动放大镜（M）">放大镜</button>
+                <select id="lens-power" aria-label="放大镜倍率" hidden>
+                  <option value="2">2×</option>
+                  <option value="3" selected>3×</option>
+                  <option value="5">5×</option>
+                </select>
+              </div>
             </div>
           </div>
-          <div id="comparison" class="comparison">
-            <figure id="reference" class="pane">
-              <button class="stage" type="button" aria-label="选中左侧照片">
-                <img alt="" draggable="false">
-                <span class="unavailable" hidden>照片暂时无法读取</span>
-              </button>
-              <figcaption><div><strong class="filename"></strong><small class="metadata"></small></div><span class="pane-state"></span></figcaption>
-            </figure>
-            <figure id="candidate" class="pane">
-              <button class="stage" type="button" aria-label="选中右侧照片">
-                <img alt="" draggable="false">
-                <span class="unavailable" hidden>照片暂时无法读取</span>
-              </button>
-              <figcaption><div><strong class="filename"></strong><small class="metadata"></small></div><span class="pane-state"></span></figcaption>
-            </figure>
-          </div>
+          <div id="comparison" class="comparison" aria-label="当前对比的照片"></div>
           <div class="decision-bar">
             <div class="decision-actions" aria-label="筛选选中的照片">
               <button id="keep" class="keep-button" type="button"><kbd>1</kbd> 保留</button>
@@ -94,6 +92,20 @@
       </section>
     </div>
   </main>
+  <template id="pane-template">
+    <figure class="pane">
+      <button class="stage" type="button">
+        <img alt="" draggable="false">
+        <span class="unavailable" hidden>照片暂时无法读取</span>
+        <span class="loupe" aria-hidden="true" hidden><canvas></canvas></span>
+      </button>
+      <figcaption>
+        <span class="slot"></span>
+        <div><strong class="filename"></strong><small class="metadata"></small></div>
+        <span class="decision-tag"></span>
+      </figcaption>
+    </figure>
+  </template>
   <footer id="shortcuts" hidden><span><kbd>←</kbd> <kbd>→</kbd> 切换照片</span><span><kbd>↑</kbd> <kbd>↓</kbd> 切换场景</span></footer>
   <dialog id="export-dialog">
     <form method="dialog" class="modal">

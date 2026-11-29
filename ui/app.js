@@ -2,6 +2,7 @@
 
 const byId = (id) => document.getElementById(id);
 const decisions = { keep: "保留", reject: "淘汰", pending: "待定" };
+const decisionSymbols = { keep: "✓ ", reject: "× ", pending: "" };
 const number = new Intl.NumberFormat("zh-CN");
 const pageSize = 72;
 const view = {
@@ -11,24 +12,35 @@ const view = {
   originals: new Set(),
   visibleGroups: [],
   scene: null,
-  reference: null,
-  candidate: null,
+  layout: 2,
+  slots: [],
   active: null,
   scope: "multi",
   listLimit: pageSize,
   exactSize: false,
   useOriginal: false,
   pan: { x: 0, y: 0 },
+  lensEnabled: false,
+  lensPower: 3,
+  lensPointer: null,
   saving: false,
 };
 
-const panes = ["reference", "candidate"].map((role) => {
-  const figure = byId(role);
-  return { role, figure, stage: figure.querySelector(".stage"), image: figure.querySelector("img"), id: null };
+const panes = Array.from({ length: 6 }, (_, index) => {
+  const figure = byId("pane-template").content.firstElementChild.cloneNode(true);
+  figure.hidden = true;
+  figure.querySelector(".slot").textContent = index + 1;
+  byId("comparison").append(figure);
+  const canvas = figure.querySelector("canvas");
+  return {
+    figure, stage: figure.querySelector(".stage"), image: figure.querySelector("img"),
+    loupe: figure.querySelector(".loupe"), canvas, context: canvas.getContext("2d"), id: null,
+  };
 });
 
 const basename = (path) => path.split("/").at(-1);
 const decisionFor = (id) => view.decisions.get(id) ?? "pending";
+const decisionText = (decision) => decisionSymbols[decision] + decisions[decision];
 const media = (id, mode) => `media/${id}/${mode}`;
 
 function create(tag, name, content) {
@@ -136,24 +148,43 @@ function renderScenes(reveal = false) {
 
 function selectScene(scene) {
   view.scene = scene;
-  view.reference = scene?.recommended_id ?? null;
-  const alternatives = scene?.members.filter(({ photo_id }) => photo_id !== view.reference) ?? [];
-  view.candidate = (alternatives.find(({ photo_id }) => decisionFor(photo_id) === "pending") ?? alternatives[0])?.photo_id ?? null;
-  view.active = view.candidate ?? view.reference;
+  view.slots = scene ? [scene.recommended_id] : [];
+  view.active = null;
   view.pan = { x: 0, y: 0 };
+  view.lensPointer = null;
   byId("no-scene").hidden = !!scene;
   byId("review-content").hidden = !scene;
   renderScenes(true);
   if (!scene) return;
+  fillSlots();
+  view.active = view.slots[1] ?? view.slots[0];
   byId("scene-title").textContent = scene.members.length === 1 ? "单张照片" : `同场景 · ${number.format(scene.members.length)} 张`;
   byId("scene-date").textContent = captureDate(view.photos.get(scene.reference_id));
   renderPanes();
   renderFilmstrip();
 }
 
+function fillSlots() {
+  const remaining = view.scene.members.map(({ photo_id }) => photo_id).filter((id) => !view.slots.includes(id));
+  const pending = remaining.filter((id) => decisionFor(id) === "pending");
+  const reviewed = remaining.filter((id) => decisionFor(id) !== "pending");
+  view.slots.push(...pending.concat(reviewed).slice(0, view.layout - view.slots.length));
+}
+
+function setLayout(layout) {
+  view.layout = layout;
+  if (view.slots.length > layout) {
+    view.slots.length = layout;
+    if (!view.slots.includes(view.active)) view.slots[layout - 1] = view.active;
+  }
+  fillSlots();
+  view.lensPointer = null;
+  renderPanes();
+}
+
 function renderPanes() {
-  for (const pane of panes) {
-    pane.id = view[pane.role];
+  for (const [index, pane] of panes.entries()) {
+    pane.id = view.slots[index] ?? null;
     pane.figure.hidden = !pane.id;
     if (!pane.id) {
       pane.image.removeAttribute("src");
@@ -166,7 +197,7 @@ function renderPanes() {
     filename.title = photo.path;
     metadata.textContent = photoDetails(photo);
     metadata.title = `${metadata.textContent} · ${captureDate(photo)}`;
-    pane.stage.setAttribute("aria-label", `选中${pane.role === "reference" ? "左" : "右"}侧照片 ${filename.textContent}`);
+    pane.stage.setAttribute("aria-label", `选中位置 ${index + 1} 的照片 ${filename.textContent}`);
     const original = (view.useOriginal || view.exactSize) && view.originals.has(pane.id);
     const url = media(pane.id, original ? "original" : "preview");
     if (pane.image.getAttribute("src") !== url) {
@@ -175,7 +206,10 @@ function renderPanes() {
       pane.image.src = url;
     }
   }
-  byId("comparison").classList.toggle("single", !view.candidate);
+  byId("comparison").dataset.count = view.slots.length;
+  for (const button of byId("layout").children) {
+    button.setAttribute("aria-pressed", String(Number(button.dataset.layout) === view.layout));
+  }
   byId("fit").setAttribute("aria-pressed", String(!view.exactSize));
   byId("actual").setAttribute("aria-pressed", String(view.exactSize));
   byId("original").setAttribute("aria-pressed", String(view.useOriginal || view.exactSize));
@@ -198,7 +232,9 @@ function renderFilmstrip() {
     tile.setAttribute("aria-label", photo.path);
     const similarity = Math.round(100 * member.similarity_to_reference);
     tile.title = `${photo.path}\n${photoDetails(photo)}\n与分组参考相似度 ${similarity}%`;
-    tile.append(thumbnail(id), create("span", "film-status"));
+    const preview = create("span", "film-preview");
+    preview.append(thumbnail(id), create("span", "slot"));
+    tile.append(preview, create("span", "decision-tag"));
     tile.addEventListener("click", () => selectPhoto(id));
     thumbnails.append(tile);
   }
@@ -211,32 +247,38 @@ function renderFilmstrip() {
 function renderSelection() {
   for (const pane of panes) {
     if (!pane.id) continue;
-    const decision = decisionFor(pane.id);
     pane.figure.classList.toggle("is-active", pane.id === view.active);
-    pane.figure.classList.toggle("is-keep", decision === "keep");
-    pane.figure.classList.toggle("is-reject", decision === "reject");
+    pane.figure.dataset.decision = decisionFor(pane.id);
     pane.stage.setAttribute("aria-pressed", String(pane.id === view.active));
-    pane.figure.querySelector(".pane-state").textContent = decisions[decision];
+    pane.figure.querySelector(".decision-tag").textContent = decisionText(decisionFor(pane.id));
   }
   for (const tile of byId("filmstrip").children) {
     const id = tile.dataset.photo;
     const decision = decisionFor(id);
+    const index = view.slots.indexOf(id);
     tile.classList.toggle("is-active", id === view.active);
-    tile.classList.toggle("is-keep", decision === "keep");
-    tile.classList.toggle("is-reject", decision === "reject");
+    tile.classList.toggle("in-comparison", index >= 0);
+    tile.dataset.decision = decision;
     tile.setAttribute("aria-current", String(id === view.active));
-    const marker = id === view.reference ? "左侧 · " : id === view.scene.recommended_id ? "推荐 · " : "";
-    tile.querySelector(".film-status").textContent = marker + decisions[decision];
+    tile.setAttribute("aria-label", `${view.photos.get(id).path} · ${decisions[decision]}${index < 0 ? "" : ` · 对比位置 ${index + 1}`}`);
+    const slot = tile.querySelector(".slot");
+    slot.hidden = index < 0;
+    slot.textContent = index + 1;
+    tile.querySelector(".decision-tag").textContent = decisionText(decision);
   }
   for (const status of Object.keys(decisions)) {
     const button = byId(status);
     button.disabled = !view.active || view.saving || decisionFor(view.active) === status;
   }
-  byId("pin").disabled = !view.active || view.active === view.reference;
+  byId("pin").disabled = !view.active || view.active === view.slots[0];
 }
 
 function selectPhoto(id, reveal = false) {
-  if (id !== view.reference) view.candidate = id;
+  if (!view.slots.includes(id)) {
+    const index = Math.max(1, view.slots.indexOf(view.active));
+    view.slots[index] = id;
+    view.lensPointer = null;
+  }
   view.active = id;
   renderPanes();
   if (reveal) byId("filmstrip").querySelector(`[data-photo="${id}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -251,41 +293,128 @@ function nativeZoom(pane) {
   return { width, height, frameWidth, frameHeight, x: Math.max(0, (width - frameWidth) / 2), y: Math.max(0, (height - frameHeight) / 2) };
 }
 
+function photoRect(pane) {
+  if (!pane.id || pane.image.hidden || !pane.image.complete || !pane.image.naturalWidth
+    || !pane.stage.clientWidth || !pane.stage.clientHeight) return null;
+  const z = nativeZoom(pane);
+  if (view.exactSize) {
+    return {
+      width: z.width, height: z.height,
+      left: (z.frameWidth - z.width) / 2 + view.pan.x * z.x,
+      top: (z.frameHeight - z.height) / 2 + view.pan.y * z.y,
+    };
+  }
+  const scale = Math.min(z.frameWidth / z.width, z.frameHeight / z.height);
+  const width = z.width * scale;
+  const height = z.height * scale;
+  return { width, height, left: (z.frameWidth - width) / 2, top: (z.frameHeight - height) / 2 };
+}
+
 function positionImages() {
   for (const pane of panes) {
-    const zoomed = view.exactSize && pane.image.complete && pane.image.naturalWidth > 0;
-    pane.stage.classList.toggle("is-zoomed", zoomed);
-    if (!zoomed) {
-      for (const property of ["width", "height", "left", "top"]) pane.image.style.removeProperty(property);
+    const rect = view.exactSize ? photoRect(pane) : null;
+    pane.stage.classList.toggle("is-zoomed", !!rect);
+    for (const property of ["width", "height", "left", "top"]) {
+      if (rect) pane.image.style[property] = `${rect[property]}px`;
+      else pane.image.style.removeProperty(property);
+    }
+  }
+  scheduleLoupe();
+}
+
+const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+let lensFrame = null;
+
+function scheduleLoupe() {
+  if (lensFrame !== null) return;
+  lensFrame = requestAnimationFrame(() => {
+    lensFrame = null;
+    updateLoupe();
+  });
+}
+
+function updateLoupe() {
+  const pointer = view.lensEnabled && view.lensPointer;
+  let point = null;
+  if (pointer) {
+    const source = photoRect(pointer.pane);
+    const stage = pointer.pane.stage.getBoundingClientRect();
+    if (source && pointer.x >= stage.left && pointer.x < stage.right && pointer.y >= stage.top && pointer.y < stage.bottom) {
+      const x = (pointer.x - stage.left - source.left) / source.width;
+      const y = (pointer.y - stage.top - source.top) / source.height;
+      if (x >= 0 && x <= 1 && y >= 0 && y <= 1) point = { x, y };
+    }
+  }
+  for (const pane of panes) {
+    const rect = point && photoRect(pane);
+    if (!rect || !pane.context) {
+      pane.loupe.hidden = true;
       continue;
     }
-    const z = nativeZoom(pane);
-    pane.image.style.width = `${z.width}px`;
-    pane.image.style.height = `${z.height}px`;
-    pane.image.style.left = `${(z.frameWidth - z.width) / 2 + view.pan.x * z.x}px`;
-    pane.image.style.top = `${(z.frameHeight - z.height) / 2 + view.pan.y * z.y}px`;
+    const width = pane.stage.clientWidth;
+    const height = pane.stage.clientHeight;
+    const size = Math.min(188, Math.floor(Math.min(width, height) * 0.68));
+    const half = size / 2;
+    const x = rect.left + point.x * rect.width;
+    const y = rect.top + point.y * rect.height;
+    const pixels = Math.ceil(size * Math.min(window.devicePixelRatio || 1, 2));
+    if (pane.canvas.width !== pixels || pane.canvas.height !== pixels) {
+      pane.canvas.width = pixels;
+      pane.canvas.height = pixels;
+    }
+    const scale = pixels / size;
+    const zoom = view.lensPower;
+    pane.context.setTransform(scale, 0, 0, scale, 0, 0);
+    pane.context.clearRect(0, 0, size, size);
+    pane.context.drawImage(pane.image, half - point.x * rect.width * zoom, half - point.y * rect.height * zoom,
+      rect.width * zoom, rect.height * zoom);
+    pane.loupe.style.width = `${size}px`;
+    pane.loupe.style.height = `${size}px`;
+    pane.loupe.style.left = `${clamp(x - half, 0, width - size)}px`;
+    pane.loupe.style.top = `${clamp(y - half, 0, height - size)}px`;
+    pane.loupe.hidden = false;
   }
 }
 
-function wirePan(pane) {
+function setLens(enabled) {
+  view.lensEnabled = enabled;
+  if (!enabled) view.lensPointer = null;
+  byId("lens").setAttribute("aria-pressed", String(enabled));
+  byId("lens-power").hidden = !enabled;
+  byId("comparison").classList.toggle("has-lens", enabled);
+  scheduleLoupe();
+}
+
+function wireStage(pane, observer) {
   let drag = null;
   let dragged = false;
-  const clamp = (number) => Math.max(-1, Math.min(1, number));
+  const track = (event) => {
+    if (!view.lensEnabled || event.pointerType === "touch") return;
+    view.lensPointer = { pane, x: event.clientX, y: event.clientY };
+    scheduleLoupe();
+  };
+  pane.stage.addEventListener("pointerenter", track);
+  pane.stage.addEventListener("pointerleave", () => {
+    if (view.lensPointer?.pane !== pane) return;
+    view.lensPointer = null;
+    scheduleLoupe();
+  });
   pane.stage.addEventListener("pointerdown", (event) => {
     dragged = false;
-    if (!view.exactSize || event.button !== 0 || !pane.id) return;
+    if (!view.exactSize || !photoRect(pane) || event.button !== 0) return;
     const z = nativeZoom(pane);
     drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, pan: { ...view.pan }, z };
     pane.stage.setPointerCapture(event.pointerId);
   });
   pane.stage.addEventListener("pointermove", (event) => {
+    track(event);
     if (!drag || drag.pointer !== event.pointerId) return;
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
     if (Math.abs(dx) + Math.abs(dy) > 3) dragged = true;
     if (!dragged) return;
-    view.pan.x = drag.z.x ? clamp(drag.pan.x + dx / drag.z.x) : 0;
-    view.pan.y = drag.z.y ? clamp(drag.pan.y + dy / drag.z.y) : 0;
+    view.pan.x = drag.z.x ? clamp(drag.pan.x + dx / drag.z.x, -1, 1) : view.pan.x;
+    view.pan.y = drag.z.y ? clamp(drag.pan.y + dy / drag.z.y, -1, 1) : view.pan.y;
     positionImages();
   });
   pane.stage.addEventListener("lostpointercapture", () => { drag = null; });
@@ -298,8 +427,9 @@ function wirePan(pane) {
     if (!pane.id) return;
     pane.image.hidden = true;
     pane.figure.querySelector(".unavailable").hidden = false;
+    positionImages();
   });
-  new ResizeObserver(positionImages).observe(pane.stage);
+  observer.observe(pane.stage);
 }
 
 async function save(decision) {
@@ -342,7 +472,17 @@ function updateExportLink() {
 }
 
 function wireControls() {
-  for (const pane of panes) wirePan(pane);
+  const observer = new ResizeObserver(positionImages);
+  for (const pane of panes) wireStage(pane, observer);
+  document.addEventListener("scroll", scheduleLoupe, { capture: true, passive: true });
+  for (const button of byId("layout").children) {
+    button.addEventListener("click", () => setLayout(Number(button.dataset.layout)));
+  }
+  byId("lens").addEventListener("click", () => setLens(!view.lensEnabled));
+  byId("lens-power").addEventListener("change", (event) => {
+    view.lensPower = Number(event.target.value);
+    scheduleLoupe();
+  });
   for (const scope of ["multi", "all"]) {
     byId(`scope-${scope}`).addEventListener("click", () => {
       view.scope = scope;
@@ -364,8 +504,9 @@ function wireControls() {
     renderPanes();
   });
   byId("pin").addEventListener("click", () => {
-    view.candidate = view.reference;
-    view.reference = view.active;
+    const index = view.slots.indexOf(view.active);
+    [view.slots[0], view.slots[index]] = [view.slots[index], view.slots[0]];
+    view.lensPointer = null;
     renderPanes();
   });
   byId("export-format").addEventListener("change", updateExportLink);
@@ -383,6 +524,8 @@ function wireControls() {
     if (marking[key]) {
       event.preventDefault();
       if (!event.repeat) save(marking[key]);
+    } else if (key.toLowerCase() === "m") {
+      if (!event.repeat) setLens(!view.lensEnabled);
     } else if (key === "ArrowLeft" || key === "ArrowRight") {
       event.preventDefault();
       const members = view.scene.members;
