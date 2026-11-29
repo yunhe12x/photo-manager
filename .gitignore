@@ -1,0 +1,4 @@
+/target/
+/.photo-manager/
+/.local/
+*.onnx

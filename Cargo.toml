@@ -1,0 +1,32 @@
+[package]
+name = "photo-manager"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "File-based photo culling with portable catalogs and local scene clustering"
+
+[features]
+default = ["onnx"]
+onnx = ["dep:libloading", "dep:ort"]
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+blake3 = { version = "1.8", features = ["pure"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+csv = "1.4"
+getrandom = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+kamadak-exif = "0.6"
+libloading = { version = "0.8", optional = true }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic", "directml", "cuda", "coreml", "openvino", "migraphx"], optional = true }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal"] }
+tokio-util = { version = "0.7", features = ["io"] }
+walkdir = "2.5"
+webbrowser = "1.0"

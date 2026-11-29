@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Photo Manager</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <div class="brand-label"><strong>Photo Manager</strong><span id="plan-name">拍摄目录</span></div>
+    </div>
+    <div id="review-progress" class="review-progress" hidden>
+      <label for="progress" id="progress-label"></label>
+      <progress id="progress" value="0" max="1"></progress>
+    </div>
+    <div class="top-actions">
+      <button id="issues-button" type="button" hidden></button>
+      <button id="export-button" type="button" hidden>导出记录</button>
+    </div>
+  </header>
+  <main>
+    <p id="loading" class="empty" role="status">正在打开拍摄目录…</p>
+    <div id="workspace" class="workspace" hidden>
+      <aside class="sidebar" aria-label="场景列表">
+        <div class="sidebar-heading"><h2>场景</h2><span id="scene-count"></span></div>
+        <div class="sidebar-controls">
+          <div class="scope" aria-label="显示范围">
+            <button id="scope-multi" type="button" aria-pressed="true">相似组</button>
+            <button id="scope-all" type="button" aria-pressed="false">全部照片</button>
+          </div>
+          <label class="sr-only" for="search">搜索文件名</label>
+          <input id="search" type="search" placeholder="搜索文件名" autocomplete="off">
+          <label class="sr-only" for="filter">按筛选状态查看场景</label>
+          <select id="filter">
+            <option value="all">全部筛选状态</option>
+            <option value="pending">含待定照片</option>
+            <option value="keep">含保留照片</option>
+            <option value="reject">含淘汰照片</option>
+          </select>
+        </div>
+        <div id="scenes" class="scene-list"></div>
+        <div id="backend" class="sidebar-footer"></div>
+      </aside>
+      <section class="review" aria-label="照片审阅">
+        <p id="no-scene" class="empty" hidden>当前条件下没有场景。</p>
+        <div id="review-content" class="review-content">
+          <div class="review-heading">
+            <div>
+              <h1 id="scene-title">照片审阅</h1>
+              <p id="scene-date"></p>
+            </div>
+            <div class="view-controls">
+              <div class="segmented" aria-label="查看尺寸">
+                <button id="fit" type="button" aria-pressed="true">适合窗口</button>
+                <button id="actual" type="button" aria-pressed="false">100%</button>
+              </div>
+              <button id="original" type="button" aria-pressed="false">原图</button>
+            </div>
+          </div>
+          <div id="comparison" class="comparison">
+            <figure id="reference" class="pane">
+              <button class="stage" type="button" aria-label="选中左侧照片">
+                <img alt="" draggable="false">
+                <span class="unavailable" hidden>照片暂时无法读取</span>
+              </button>
+              <figcaption><div><strong class="filename"></strong><small class="metadata"></small></div><span class="pane-state"></span></figcaption>
+            </figure>
+            <figure id="candidate" class="pane">
+              <button class="stage" type="button" aria-label="选中右侧照片">
+                <img alt="" draggable="false">
+                <span class="unavailable" hidden>照片暂时无法读取</span>
+              </button>
+              <figcaption><div><strong class="filename"></strong><small class="metadata"></small></div><span class="pane-state"></span></figcaption>
+            </figure>
+          </div>
+          <div class="decision-bar">
+            <div class="decision-actions" aria-label="筛选选中的照片">
+              <button id="keep" class="keep-button" type="button"><kbd>1</kbd> 保留</button>
+              <button id="reject" type="button"><kbd>2</kbd> 淘汰</button>
+              <button id="pending" type="button"><kbd>0</kbd> 撤回</button>
+            </div>
+            <div class="review-actions">
+              <button id="pin" type="button">设为左侧</button>
+              <span id="save-status" role="status"></span>
+            </div>
+          </div>
+          <div id="filmstrip" class="filmstrip" aria-label="组内照片"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <footer id="shortcuts" hidden><span><kbd>←</kbd> <kbd>→</kbd> 切换照片</span><span><kbd>↑</kbd> <kbd>↓</kbd> 切换场景</span></footer>
+  <dialog id="export-dialog">
+    <form method="dialog" class="modal">
+      <h2>导出筛选记录</h2>
+      <label>格式<select id="export-format"><option value="csv">CSV</option><option value="json">JSON</option></select></label>
+      <label>范围<select id="export-filter"><option value="all">全部照片</option><option value="keep">保留</option><option value="reject">淘汰</option><option value="pending">待定</option></select></label>
+      <div class="modal-actions"><button>关闭</button><a id="export-link" class="button keep-button" href="api/export/csv">下载</a></div>
+    </form>
+  </dialog>
+  <dialog id="issues-dialog">
+    <div class="modal issue-modal">
+      <h2>扫描问题</h2>
+      <ul id="issues-list"></ul>
+      <form method="dialog" class="modal-actions"><button>关闭</button></form>
+    </div>
+  </dialog>
+</body>
+</html>
