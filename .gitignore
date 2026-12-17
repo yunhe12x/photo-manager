@@ -1,4 +1,7 @@
 /target/
+/dist/
+/.photo-manager-quarantine/
+__pycache__/
 /.photo-manager/
 /.local/
 *.onnx

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>打开图库 · Photo Manager</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="setup.js"></script>
+</head>
+<body class="setup">
+  <main class="welcome">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><strong>Photo Manager</strong></div>
+    <h1>打开照片库</h1>
+    <p>选择原片所在的文件夹。首次打开会扫描所有子目录，在这台电脑上建立索引和预览。</p>
+    <form id="open-form">
+      <label for="directory">本地文件夹或网络共享路径</label>
+      <input id="directory" required autocomplete="off" autofocus placeholder="例如 \\NAS\家庭共享\photos 或 /Volumes/photos">
+      <div class="setup-actions">
+        <button class="keep-button" type="submit">打开图库</button>
+        <button type="submit" id="refresh">更新索引</button>
+        <button type="button" id="quit">退出</button>
+      </div>
+      <p role="status" id="message">有新照片时选择「更新索引」。日常打开直接使用已保存的图库。</p>
+    </form>
+    <small>支持 JPEG、PNG、WebP、TIFF。扫描和评分都不会改动原片。</small>
+  </main>
+</body>
+</html>

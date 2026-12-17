@@ -1,6 +1,9 @@
+mod agent;
 mod catalog;
 mod cluster;
+mod dedupe;
 mod inference;
+mod library;
 mod photo;
 mod ranking;
 mod scan;
@@ -10,7 +13,7 @@ use std::io;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use catalog::{Catalog, Decision, ExportFormat, Review};
+use catalog::{Catalog, ExportFormat, Review};
 use clap::{Args, Parser, Subcommand};
 use inference::{Backend, InferenceConfig};
 use scan::{DEFAULT_THRESHOLD, DEFAULT_WINDOW_SECONDS, Plan};
@@ -19,11 +22,45 @@ use scan::{DEFAULT_THRESHOLD, DEFAULT_WINDOW_SECONDS, Plan};
 #[command(version, about)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start the local library chooser (also the default when double-clicked).
+    Start {
+        /// Open this directory in the desktop library on launch.
+        directory: Option<PathBuf>,
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Report identical copies. Changes require an explicit action.
+    Dedupe {
+        #[command(flatten)]
+        plan: PlanArgs,
+        #[arg(long,value_enum,default_value_t=dedupe::Action::Report)]
+        action: dedupe::Action,
+        /// Required for permanently removing verified quarantined copies.
+        #[arg(long)]
+        confirm_delete: bool,
+    },
+    /// Serve the indexed collection to an MCP client over stdio.
+    Mcp {
+        #[command(flatten)]
+        plan: PlanArgs,
+        /// Allow saving stars and review decisions (never file operations).
+        #[arg(long)]
+        allow_write: bool,
+    },
+    /// Copy selected originals into a new directory outside the library.
+    Copy {
+        #[command(flatten)]
+        plan: PlanArgs,
+        #[command(flatten)]
+        filter: library::Filter,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Scan a shoot directory, build previews, and group visually related photos.
     Scan {
         #[command(flatten)]
@@ -47,15 +84,14 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
-    /// Export the catalog's review decisions as CSV or JSON.
+    /// Export the library as CSV, JSON or a list of relative paths.
     Export {
         #[command(flatten)]
         plan: PlanArgs,
         #[arg(long, value_enum, default_value_t = ExportFormat::Csv)]
         format: ExportFormat,
-        /// Include only photos with this review decision. Default is all photos.
-        #[arg(long, value_enum)]
-        decision: Option<Decision>,
+        #[command(flatten)]
+        filter: library::Filter,
         /// Write atomically to this file. Default is stdout.
         #[arg(long)]
         output: Option<PathBuf>,
@@ -69,11 +105,23 @@ struct PlanArgs {
     /// Store catalog, review, and caches here. Defaults to <directory>/.photo-manager.
     #[arg(long)]
     state_dir: Option<PathBuf>,
+    /// Use the same per-user database directory as the desktop library chooser.
+    #[arg(long, conflicts_with = "state_dir")]
+    local: bool,
 }
 
 impl PlanArgs {
     fn open(&self) -> Result<Plan> {
-        Plan::open(&self.directory, self.state_dir.as_deref())
+        Plan::open(&self.directory, Some(&self.records()?))
+    }
+    fn records(&self) -> Result<PathBuf> {
+        if self.local {
+            return scan::local_state(&self.directory);
+        }
+        Ok(self
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| self.directory.join(catalog::STATE_DIR)))
     }
 }
 
@@ -121,14 +169,15 @@ impl ScanArgs {
             || self.model.is_some()
     }
 
-    fn options(self) -> Result<scan::Options> {
+    fn options(self, rank_unique: bool) -> Result<scan::Options> {
         let threshold = self.threshold.unwrap_or(DEFAULT_THRESHOLD);
         ensure!(
             (0.65..=0.99).contains(&threshold),
             "--threshold must be between 0.65 and 0.99"
         );
         Ok(scan::Options {
-            recursive: self.recursive,
+            rank_unique,
+            recursive: self.recursive || rank_unique,
             threshold,
             window_seconds: self.window_seconds.unwrap_or(DEFAULT_WINDOW_SECONDS),
             jobs: self.jobs.map_or_else(
@@ -148,9 +197,39 @@ impl ScanArgs {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    match Cli::parse().command.unwrap_or(Command::Start {
+        no_open: false,
+        directory: None,
+    }) {
+        Command::Start { no_open, directory } => {
+            let directory = directory.map(std::path::absolute).transpose()?;
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(server::serve(None, 0, !no_open, directory))?;
+        }
+        Command::Mcp { plan, allow_write } => agent::serve(plan.open()?, allow_write)?,
+        Command::Dedupe {
+            plan,
+            action,
+            confirm_delete,
+        } => dedupe::run(&plan.open()?, action, confirm_delete, None)?,
+        Command::Copy {
+            plan,
+            filter,
+            output,
+        } => {
+            let plan = plan.open()?;
+            let inventory = plan
+                .catalog_for_review()?
+                .context("scan this directory first")?;
+            library::index(&plan.state, &inventory)?;
+            let review = Review::read(&plan.state.join("review.json"))?;
+            let rows = library::select(&plan.state, &inventory, &review, &filter)?;
+            library::copy_selection(&plan, &inventory, &rows, &output)?;
+        }
         Command::Scan { plan, options } => {
-            scan::run(&plan.open()?, &options.options()?)?;
+            scan::run(&plan.open()?, &options.options(plan.local)?)?;
         }
         Command::Review {
             plan,
@@ -159,6 +238,7 @@ fn main() -> Result<()> {
             no_open,
             port,
         } => {
+            let rank_unique = plan.local;
             let plan = plan.open()?;
             let existing = if refresh || options.requests_scan() {
                 None
@@ -167,25 +247,27 @@ fn main() -> Result<()> {
             };
             let catalog = match existing {
                 Some(catalog) => catalog,
-                None => scan::run(&plan, &options.options()?)?,
+                None => scan::run(&plan, &options.options(rank_unique)?)?,
             };
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(server::serve(plan, catalog, port, !no_open))?;
+                .block_on(server::serve(Some((plan, catalog)), port, !no_open, None))?;
         }
         Command::Export {
             plan,
             format,
-            decision,
+            filter,
             output,
         } => {
-            let records = plan
-                .state_dir
-                .unwrap_or_else(|| plan.directory.join(catalog::STATE_DIR));
+            let records = plan.records()?;
             let inventory = Catalog::read(&records.join("catalog.json"))?
                 .context("catalog is missing, scan the plan first")?;
             let review = Review::read(&records.join("review.json"))?;
+            if !records.join("library.sqlite3").exists() {
+                library::index(&records, &inventory)?;
+            }
+            let rows = library::select(&records, &inventory, &review, &filter)?;
             if let Some(path) = output {
                 ensure!(
                     !path.exists(),
@@ -197,17 +279,11 @@ fn main() -> Result<()> {
                     .filter(|parent| !parent.as_os_str().is_empty())
                     .unwrap_or_else(|| std::path::Path::new("."));
                 let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-                catalog::export(
-                    &inventory,
-                    &review,
-                    decision,
-                    format,
-                    temporary.as_file_mut(),
-                )?;
+                catalog::export(&inventory, &rows, format, temporary.as_file_mut())?;
                 temporary.as_file().sync_all()?;
                 temporary.persist_noclobber(path)?;
             } else {
-                catalog::export(&inventory, &review, decision, format, io::stdout().lock())?;
+                catalog::export(&inventory, &rows, format, io::stdout().lock())?;
             }
         }
     }

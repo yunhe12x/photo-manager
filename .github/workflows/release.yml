@@ -1,0 +1,78 @@
+name: Package Photo Manager
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install Pillow==11.3.0
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:MAKENSIS = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path -LiteralPath $env:MAKENSIS)) {
+            choco install nsis -y --no-progress
+          }
+          cargo build --locked --release
+          python scripts/package.py windows target/release/photo-manager.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+          $installer = (Get-ChildItem dist/*setup.exe).FullName
+          $out = Join-Path $env:RUNNER_TEMP "CheckPhotoManager"
+          $p = Start-Process -FilePath $installer -ArgumentList "/S /EXTRACTONLY /D=$out" -PassThru -Wait -WindowStyle Hidden
+          if ($p.ExitCode -ne 0) { throw 'Extraction failed' }
+          & "$out\photo-manager.exe" --version
+      - if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --release
+          python scripts/package.py linux target/release/photo-manager
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --extract dist/*.deb "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/usr/bin/photo-manager" --version
+      - if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          python scripts/package.py macos target/aarch64-apple-darwin/release/photo-manager target/x86_64-apple-darwin/release/photo-manager
+          unzip -q dist/*.zip -d "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/Photo Manager.app/Contents/MacOS/photo-manager" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  bundle:
+    runs-on: ubuntu-latest
+    needs: package
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum * > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhotoManager
+          path: dist/*

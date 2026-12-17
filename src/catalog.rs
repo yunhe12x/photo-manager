@@ -128,6 +128,8 @@ pub struct ModelInfo {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct GroupSettings {
+    #[serde(default)]
+    pub rank_unique: bool,
     pub algorithm: String,
     pub threshold: f32,
     pub window_seconds: u32,
@@ -226,6 +228,109 @@ pub struct Review {
 }
 
 impl Review {
+    pub fn eligible<'a>(
+        &self,
+        photos: impl Iterator<Item = &'a Photo>,
+        unique: bool,
+    ) -> Vec<&'a Photo> {
+        let mut seen = HashSet::new();
+        photos
+            .filter(|p| {
+                self.decision(p) != Decision::Reject && (!unique || seen.insert(&p.content_blake3))
+            })
+            .collect()
+    }
+    pub fn follow_moves(state: &Path, before: &Catalog, after: &Catalog) -> Result<()> {
+        if !state.join("review.json").is_file() {
+            return Ok(());
+        }
+        fn unique(catalog: &Catalog) -> HashMap<&str, Option<&Photo>> {
+            let mut photos = HashMap::new();
+            for p in &catalog.photos {
+                photos
+                    .entry(p.content_blake3.as_str())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(p));
+            }
+            photos
+        }
+        let old = unique(before);
+        let new = unique(after);
+        let moves: HashMap<_, _> = old
+            .into_iter()
+            .filter_map(|(hash, p)| {
+                let (p, q) = (p?, new.get(hash).copied().flatten()?);
+                (p.path != q.path).then_some((p.path.as_str(), q))
+            })
+            .collect();
+        // Even if the scene's original anchor was quarantined, a surviving
+        // copy of that content identifies its new group.
+        let mut group_moves: HashMap<_, _> = moves
+            .iter()
+            .map(|(path, p)| (photo_id(path), p.id.clone()))
+            .collect();
+        if after.settings.rank_unique {
+            let by_id: HashMap<_, _> = after
+                .photos
+                .iter()
+                .map(|p| (&p.id, &p.content_blake3))
+                .collect();
+            let mut groups = HashMap::new();
+            for g in &after.groups {
+                for member in &g.members {
+                    groups.insert(by_id[&member.photo_id], &g.id);
+                }
+            }
+            let anchors: HashSet<_> = before.groups.iter().map(|g| &g.reference_id).collect();
+            group_moves = before
+                .photos
+                .iter()
+                .filter(|p| anchors.contains(&p.id))
+                .filter_map(|p| {
+                    let &target = groups.get(&p.content_blake3)?;
+                    (target != &p.id).then(|| (p.id.clone(), target.clone()))
+                })
+                .collect();
+        }
+        if moves.is_empty() && group_moves.is_empty() {
+            return Ok(());
+        }
+        Self::edit(state, |review| {
+            let entries: Vec<_> = moves
+                .iter()
+                .filter_map(|(&path, &p)| {
+                    if review.decisions.get(path)?.content_blake3 != p.content_blake3 {
+                        return None;
+                    }
+                    Some((p.path.clone(), review.decisions.remove(path)?))
+                })
+                .collect();
+            review.decisions.extend(entries);
+            for rank in review.rankings.values_mut() {
+                rank.follow_moves(&moves);
+            }
+            let relocated: Vec<_> = group_moves
+                .iter()
+                .filter_map(|(id, target)| {
+                    review
+                        .rankings
+                        .remove(id)
+                        .map(|r| (id.clone(), target.clone(), r))
+                })
+                .collect();
+            for (original, target, ranking) in relocated {
+                let key = if review.rankings.contains_key(&target) {
+                    original
+                } else {
+                    target
+                };
+                review.rankings.insert(key, ranking);
+            }
+            Some(())
+        })?;
+        Ok(())
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         let review = read_json::<Self>(path)?.unwrap_or_else(|| Self {
             schema_version: SCHEMA_VERSION,
@@ -289,84 +394,15 @@ impl Review {
 pub enum ExportFormat {
     Csv,
     Json,
-}
-
-#[derive(Serialize)]
-struct ExportRow<'a> {
-    path: &'a str,
-    decision: Decision,
-    group_id: &'a str,
-    content_blake3: &'a str,
-    captured_at: Option<&'a str>,
-    scene_rank: Option<usize>,
-}
-
-#[derive(Serialize)]
-struct Export<'a> {
-    schema_version: u32,
-    plan: &'a str,
-    photos: Vec<ExportRow<'a>>,
+    Paths,
 }
 
 pub fn export(
     catalog: &Catalog,
-    review: &Review,
-    filter: Option<Decision>,
+    rows: &[crate::library::Row<'_>],
     format: ExportFormat,
-    writer: impl Write,
+    mut writer: impl Write,
 ) -> Result<()> {
-    let groups: HashMap<_, _> = catalog
-        .groups
-        .iter()
-        .flat_map(|group| {
-            group
-                .members
-                .iter()
-                .map(|member| (member.photo_id.as_str(), group.id.as_str()))
-        })
-        .collect();
-    let photos_by_id: HashMap<_, _> = catalog
-        .photos
-        .iter()
-        .map(|photo| (photo.id.as_str(), photo))
-        .collect();
-    let mut ranks = HashMap::new();
-    for group in &catalog.groups {
-        let eligible: Vec<_> = group
-            .members
-            .iter()
-            .map(|member| photos_by_id[member.photo_id.as_str()])
-            .filter(|photo| review.decision(photo) != Decision::Reject)
-            .collect();
-        let ranking = review.ranking(&group.id, &eligible);
-        if ranking.pair.is_none() {
-            ranks.extend(
-                ranking
-                    .order
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, id)| (id, index + 1)),
-            );
-        }
-    }
-    let rows = catalog.photos.iter().filter_map(|photo| {
-        let decision = review.decision(photo);
-        if filter.is_some_and(|filter| filter != decision) {
-            return None;
-        }
-        Some(ExportRow {
-            path: &photo.path,
-            decision,
-            group_id: groups[photo.id.as_str()],
-            content_blake3: &photo.content_blake3,
-            captured_at: photo
-                .metadata
-                .captured_at
-                .as_ref()
-                .map(|time| time.value.as_str()),
-            scene_rank: ranks.get(&photo.id).copied(),
-        })
-    });
     match format {
         ExportFormat::Csv => {
             let mut csv = csv::WriterBuilder::new()
@@ -379,28 +415,48 @@ pub fn export(
                 "content_blake3",
                 "captured_at",
                 "scene_rank",
+                "stars",
+                "copies",
+                "id",
+                "scene_score",
+                "width",
+                "height",
+                "camera",
+                "sharpness",
+                "clipped_fraction",
             ])?;
             for row in rows {
-                // An explicit relative prefix also makes names beginning with '=' safe in spreadsheets.
                 let path = format!("./{}", row.path);
-                csv.serialize(ExportRow { path: &path, ..row })?;
+                let camera = row.camera.map(|s| {
+                    if s.trim_start().starts_with(['=', '+', '-', '@']) {
+                        format!("'{s}")
+                    } else {
+                        s.to_owned()
+                    }
+                });
+                csv.serialize(crate::library::Row {
+                    path: &path,
+                    camera: camera.as_deref(),
+                    ..*row
+                })?;
             }
             csv.flush()?;
         }
         ExportFormat::Json => serde_json::to_writer_pretty(
             writer,
-            &Export {
-                schema_version: SCHEMA_VERSION,
-                plan: &catalog.plan,
-                photos: rows.collect(),
-            },
+            &serde_json::json!({"schema_version":SCHEMA_VERSION,"plan":catalog.plan,"photos":rows}),
         )?,
+        ExportFormat::Paths => {
+            for row in rows {
+                writeln!(writer, "{}", row.path)?;
+            }
+        }
     }
     Ok(())
 }
-
 pub fn now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub fn path_string(path: &Path) -> Result<String> {

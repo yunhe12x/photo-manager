@@ -20,7 +20,37 @@ pub const DEFAULT_THRESHOLD: f32 = 0.82;
 pub const DEFAULT_WINDOW_SECONDS: u32 = 180;
 const CACHE_VERSION: u32 = 1;
 
+pub fn home() -> Result<PathBuf> {
+    let env = |key| std::env::var_os(key).map(PathBuf::from);
+    let base = if cfg!(windows) {
+        env("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|p| p.join("Library/Application Support"))
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|p| p.join(".local/share")))
+    };
+    Ok(base
+        .context("missing user data directory")?
+        .join("PhotoManager"))
+}
+
+pub fn local_state(root: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(root)?;
+    let mut key = path
+        .components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned();
+    if cfg!(windows) {
+        key = key.replace('/', "\\").to_lowercase();
+    }
+    Ok(home()?
+        .join("libraries")
+        .join(crate::catalog::photo_id(&key)))
+}
+
 pub struct Options {
+    pub rank_unique: bool,
     pub recursive: bool,
     pub threshold: f32,
     pub window_seconds: u32,
@@ -29,6 +59,7 @@ pub struct Options {
     pub model: Option<InferenceConfig>,
 }
 
+#[derive(Clone)]
 pub struct Plan {
     pub root: PathBuf,
     pub state: PathBuf,
@@ -55,7 +86,7 @@ impl Plan {
         self.state.join("catalog.json")
     }
 
-    fn marker_path(&self) -> PathBuf {
+    pub fn marker_path(&self) -> PathBuf {
         self.state.join("cache/source.json")
     }
 
@@ -63,11 +94,14 @@ impl Plan {
         let Some(catalog) = Catalog::read(&self.catalog_path())? else {
             return Ok(None);
         };
-        let marker = read_json::<SourceMarker>(&self.marker_path()).unwrap_or_default();
-        let current = marker.is_some_and(|marker| {
+        Ok(self.is_current(&catalog)?.then_some(catalog))
+    }
+
+    pub fn is_current(&self, catalog: &Catalog) -> Result<bool> {
+        let marker = read_json::<SourceMarker>(&self.marker_path())?;
+        Ok(marker.is_some_and(|marker| {
             marker.root == self.root.to_string_lossy() && marker.scanned_at == catalog.scanned_at
-        });
-        Ok(current.then_some(catalog))
+        }))
     }
 }
 
@@ -86,6 +120,14 @@ struct Cache {
 }
 
 pub fn run(plan: &Plan, options: &Options) -> Result<Catalog> {
+    run_with_progress(plan, options, |_| {})
+}
+
+pub fn run_with_progress(
+    plan: &Plan,
+    options: &Options,
+    progress: impl Fn(String),
+) -> Result<Catalog> {
     let total = Instant::now();
     fs::create_dir_all(&plan.state)
         .with_context(|| format!("creating {}", plan.state.display()))?;
@@ -99,7 +141,16 @@ pub fn run(plan: &Plan, options: &Options) -> Result<Catalog> {
         .context("could not lock the state directory for scanning")?;
     fs::create_dir_all(plan.state.join("cache/previews"))?;
 
+    progress("正在读取目录和子目录…".into());
     let (sources, mut issues) = discover(plan, &canonical_state, options.recursive);
+    progress(format!(
+        "已发现 {} 个图片文件，正在读取预览…",
+        sources.len()
+    ));
+    ensure!(
+        !issues.iter().any(|i| i.path == "."),
+        "cannot enumerate photo directory"
+    );
     let mut engine = options.model.as_ref().map(Engine::new).transpose()?;
     let model = engine.as_ref().map(|engine| engine.info.clone());
     let embedding_size = engine.as_ref().map(|engine| engine.embedding_size);
@@ -204,6 +255,10 @@ pub fn run(plan: &Plan, options: &Options) -> Result<Catalog> {
             );
         }
         processed += chunk.len();
+        progress(format!(
+            "已扫描 {processed} / {}，复用 {reused} 份缓存。",
+            sources.len()
+        ));
         if processed >= progress_at && processed < sources.len() {
             eprintln!(
                 "Scanned {processed}/{} ({reused} reused, {:.1}s).",
@@ -214,6 +269,11 @@ pub fn run(plan: &Plan, options: &Options) -> Result<Catalog> {
         }
     }
 
+    progress("正在分组并保存图库索引…".into());
+    ensure!(
+        !indexed.is_empty() || issues.is_empty() || !plan.catalog_path().exists(),
+        "no images could be opened; keeping the previous catalog"
+    );
     indexed.sort_by(|a, b| a.photo.path.cmp(&b.photo.path));
     issues.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.message.cmp(&b.message)));
     let groups = cluster::group(&indexed, options.threshold, options.window_seconds);
@@ -225,6 +285,7 @@ pub fn run(plan: &Plan, options: &Options) -> Result<Catalog> {
         ),
         scanned_at: now(),
         settings: GroupSettings {
+            rank_unique: options.rank_unique,
             algorithm: cluster::ALGORITHM.to_owned(),
             threshold: options.threshold,
             window_seconds: options.window_seconds,
@@ -249,7 +310,11 @@ pub fn run(plan: &Plan, options: &Options) -> Result<Catalog> {
         },
         false,
     )?;
+    if let Some(previous) = Catalog::read(&plan.catalog_path())? {
+        crate::catalog::Review::follow_moves(&plan.state, &previous, &catalog)?;
+    }
     write_json(&plan.catalog_path(), &catalog, true)?;
+    crate::library::index(&plan.state, &catalog)?;
     write_json(
         &plan.marker_path(),
         &SourceMarker {
@@ -286,6 +351,7 @@ fn discover(plan: &Plan, state: &Path, recursive: bool) -> (Vec<Source>, Vec<Iss
         .filter_entry(|entry| {
             entry.depth() == 0
                 || (entry.file_name() != STATE_DIR
+                    && entry.file_name() != crate::dedupe::TRASH
                     && entry.path() != state
                     && !entry.path_is_symlink())
         });

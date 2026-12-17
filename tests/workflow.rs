@@ -303,14 +303,14 @@ fn scene_ranking_resumes_and_exports_a_strict_order() {
         .to_string()
     };
     let finish = |server: &ReviewServer| {
-        for _ in 0..9 {
+        for _ in 0..=7 {
             let ranking = get(server);
             if ranking["pair"].is_null() {
                 return ranking;
             }
             assert_eq!(server.request("PUT", &endpoint, &vote_for(&ranking)).0, 200);
         }
-        panic!("ranking did not finish within the binary insertion comparison bound");
+        panic!("five photos must finish in seven comparisons");
     };
 
     let server = ReviewServer::start(&root, &state);
@@ -337,7 +337,11 @@ fn scene_ranking_resumes_and_exports_a_strict_order() {
             .0,
         200
     );
-    let survivors = finish(&server);
+    let survivors = get(&server);
+    assert!(
+        survivors["pair"].is_null(),
+        "rejection must preserve transitive order"
+    );
     let expected: Vec<_> = preferred
         .iter()
         .copied()
@@ -371,4 +375,271 @@ fn scene_ranking_resumes_and_exports_a_strict_order() {
         200
     );
     assert_eq!(get(&server)["order"], completed["order"]);
+}
+
+fn mcp(root: &Path, state: &Path, write: bool, calls: Vec<(&str, Value)>) -> Vec<Value> {
+    let mut cmd = command("mcp", root, state);
+    if write {
+        cmd.arg("--allow-write");
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, (method, params)) in calls.into_iter().enumerate() {
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap()["result"].clone())
+        .collect()
+}
+
+#[test]
+fn agent_and_library_share_star_ratings_with_move_and_export_support() {
+    use serde_json::json;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("照片库");
+    let state = folder.path().join("index");
+    fs::create_dir_all(root.join("旅行")).unwrap();
+    let first = root.join("旅行/照片.jpg");
+    scene(&first, 0);
+    scene(&root.join("other.jpg"), 9);
+    run(command("scan", &root, &state).arg("--recursive"));
+    let db = rusqlite::Connection::open(state.join("library.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, usize>(0))
+            .unwrap(),
+        2
+    );
+    let catalog = read_json(&state.join("catalog.json"));
+    let p = &catalog["photos"][1];
+    let rate = json!({"name":"rate_photo","arguments":{"id":p["id"],"content_blake3":p["content_blake3"],"stars":4}});
+    let responses = mcp(
+        &root,
+        &state,
+        false,
+        vec![
+            ("initialize", json!({"protocolVersion":"2025-03-26"})),
+            ("tools/list", json!({})),
+            ("tools/call", rate.clone()),
+            (
+                "tools/call",
+                json!({"name":"get_preview","arguments":{"id":p["id"]}}),
+            ),
+        ],
+    );
+    assert_eq!(responses[0]["protocolVersion"], "2025-03-26");
+    assert_eq!(responses[1]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(responses[2]["isError"], true);
+    assert!(
+        responses[3]["content"][0]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("/9j/")
+    );
+    let mut stale = rate.clone();
+    stale["arguments"]["content_blake3"] = json!("wrong");
+    let responses = mcp(
+        &root,
+        &state,
+        true,
+        vec![
+            ("tools/call", stale),
+            ("tools/call", rate),
+            (
+                "tools/call",
+                json!({"name":"set_decision","arguments":{"id":p["id"],"content_blake3":p["content_blake3"],"decision":"keep"}}),
+            ),
+            (
+                "tools/call",
+                json!({"name":"search_photos","arguments":{"q":"旅行","decision":"keep","min_stars":4}}),
+            ),
+        ],
+    );
+    assert_eq!(responses[0]["isError"], true);
+    let found: Value =
+        serde_json::from_str(responses[3]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(found["total"], 1);
+    assert_eq!(found["photos"][0]["stars"], 4);
+    let other = root.join("moved.jpg");
+    fs::rename(first, &other).unwrap();
+    run(command("scan", &root, &state).arg("--recursive"));
+    let paths = run(command("export", &root, &state).args([
+        "--min-stars",
+        "4",
+        "--decision",
+        "keep",
+        "--format",
+        "paths",
+    ]));
+    assert_eq!(paths.stdout, b"moved.jpg\n");
+    let out = folder.path().join("selection");
+    run(command("copy", &root, &state)
+        .args(["--min-stars", "4", "--output"])
+        .arg(&out));
+    assert_eq!(
+        fs::read(&other).unwrap(),
+        fs::read(out.join("moved.jpg")).unwrap()
+    );
+    assert!(!out.join("other.jpg").exists());
+    let server = ReviewServer::start(&root, &state);
+    let id = read_json(&state.join("catalog.json"))["photos"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        server
+            .request("PUT", &format!("api/stars/{id}"), r#"{"stars":6}"#)
+            .0,
+        400
+    );
+    assert_eq!(
+        server
+            .request("PUT", &format!("api/stars/{id}"), r#"{"stars":5}"#)
+            .0,
+        204
+    );
+    assert_eq!(
+        server
+            .request("GET", "api/export/paths?min_stars=5&unique=true", "")
+            .1,
+        b"moved.jpg\n"
+    );
+    drop(server);
+    scene(&other, 22);
+    run(command("scan", &root, &state).arg("--rebuild"));
+    assert!(
+        run(command("export", &root, &state).args(["--min-stars", "1", "--format", "paths"]))
+            .stdout
+            .is_empty()
+    );
+}
+
+#[test]
+fn exact_dedupe_is_reversible_and_purge_checks_the_keeper_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("photos");
+    let state = folder.path().join("db");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    let keeper = root.join("a.jpg");
+    let duplicate = root.join("nested/b.jpg");
+    scene(&keeper, 0);
+    scene(&root.join("similar.jpg"), 2);
+    fs::copy(&keeper, &duplicate).unwrap();
+    run(command("scan", &root, &state).arg("--recursive"));
+    let dedupe = |action: &str, confirm: bool| {
+        let mut cmd = command("dedupe", &root, &state);
+        cmd.args(["--action", action]);
+        if confirm {
+            cmd.arg("--confirm-delete");
+        }
+        cmd.output().unwrap()
+    };
+    let report: Value = serde_json::from_slice(&dedupe("report", false).stdout).unwrap();
+    assert_eq!(report["duplicates"].as_array().unwrap().len(), 1);
+    assert_eq!(report["duplicates"][0]["keep"], "a.jpg");
+    assert!(duplicate.exists());
+    let before = fs::read(&keeper).unwrap();
+    assert!(dedupe("quarantine", false).status.success());
+    assert!(!duplicate.exists());
+    assert_eq!(
+        read_json(&state.join("catalog.json"))["photos"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fs::write(&duplicate, b"unrelated").unwrap();
+    assert!(!dedupe("restore", false).status.success());
+    assert_eq!(fs::read(&duplicate).unwrap(), b"unrelated");
+    fs::remove_file(&duplicate).unwrap();
+    assert!(dedupe("restore", false).status.success());
+    assert_eq!(fs::read(&duplicate).unwrap(), before);
+    assert!(dedupe("quarantine", false).status.success());
+    assert!(!dedupe("purge", false).status.success());
+    fs::write(&keeper, b"changed").unwrap();
+    assert!(!dedupe("purge", true).status.success());
+    fs::write(&keeper, &before).unwrap();
+    assert!(dedupe("purge", true).status.success());
+    assert_eq!(fs::read(&keeper).unwrap(), before);
+    assert!(root.join("similar.jpg").is_file());
+    assert!(
+        fs::read_dir(root.join(".photo-manager-quarantine"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn desktop_groups_exact_copies_and_carries_ranking_across_quarantine() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("family");
+    fs::create_dir_all(root.join("trip")).unwrap();
+    // The first path sorts before the nested copy and is the original anchor.
+    scene(&root.join("a.jpg"), 0);
+    scene(&root.join("b.jpg"), 2);
+    fs::copy(root.join("a.jpg"), root.join("trip/copy.jpg")).unwrap();
+    let local = |operation: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_photo-manager"));
+        cmd.arg(operation)
+            .arg(&root)
+            .arg("--local")
+            .env("LOCALAPPDATA", folder.path())
+            .env("HOME", folder.path())
+            .env("XDG_DATA_HOME", folder.path())
+            .env_remove("PHOTO_MANAGER_MODEL");
+        cmd
+    };
+    run(&mut local("scan"));
+    let index = walkdir::WalkDir::new(folder.path())
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.file_name() == "catalog.json")
+        .unwrap()
+        .into_path();
+    let state = index.parent().unwrap();
+    let catalog = read_json(&index);
+    assert_eq!(catalog["photos"].as_array().unwrap().len(), 3);
+    let server = ReviewServer::start(&root, state);
+    let copy_id = catalog["photos"][2]["id"].as_str().unwrap();
+    assert_eq!(
+        server
+            .request("PUT", &format!("api/decision/{copy_id}"), KEEP)
+            .0,
+        200
+    );
+    let endpoint = format!(
+        "api/ranking/{}",
+        catalog["groups"][0]["id"].as_str().unwrap()
+    );
+    let ranking: Value = serde_json::from_slice(&server.request("GET", &endpoint, "").1).unwrap();
+    assert_eq!(ranking["total"], 2);
+    let vote = serde_json::json!({
+        "action":"compare","revision":ranking["revision"],"left":ranking["pair"]["left"],
+        "right":ranking["pair"]["right"],"winner":catalog["photos"][0]["id"]
+    });
+    assert_eq!(server.request("PUT", &endpoint, &vote.to_string()).0, 200);
+    drop(server);
+    let winners = || run(local("export").args(["--top", "1", "--unique", "--format", "json"]));
+    let before: Value = serde_json::from_slice(&winners().stdout).unwrap();
+    assert_eq!(before["photos"].as_array().unwrap().len(), 1);
+    assert_eq!(before["photos"][0]["scene_score"], 100);
+    run(local("dedupe").args(["--action", "quarantine"]));
+    assert!(!root.join("a.jpg").exists());
+    let after: Value = serde_json::from_slice(&winners().stdout).unwrap();
+    assert_eq!(after["photos"][0]["path"], "trip/copy.jpg");
+    assert_eq!(after["photos"][0]["scene_score"], 100);
 }

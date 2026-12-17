@@ -29,6 +29,12 @@ const view = {
   lensPower: 3,
   lensPointer: null,
   saving: false,
+  library: false,
+  copies: new Map(),
+  groups: new Map(),
+  ratings: {},
+  limit: pageSize,
+  cleanup: null,
 };
 
 const panes = Array.from({ length: 6 }, (_, index) => {
@@ -46,7 +52,9 @@ const panes = Array.from({ length: 6 }, (_, index) => {
 const basename = (path) => path.split("/").at(-1);
 const decisionFor = (id) => view.decisions.get(id) ?? "pending";
 const decisionText = (decision) => decisionSymbols[decision] + decisions[decision];
-const media = (id, mode) => `media/${id}/${mode}`;
+const media = (id, mode) => `media/${id}/${mode}?v=${view.photos.get(id).content_blake3}`;
+const starsFor = photo => view.ratings[photo.content_blake3] ?? 0;
+const headers = () => ({"Content-Type":"application/json", "X-Catalog":view.catalog.scanned_at});
 
 function create(tag, name, content) {
   const element = document.createElement(tag);
@@ -257,8 +265,8 @@ function renderWorkflow(shown) {
   let status;
   let empty;
   if (isRanking) {
-    status = ranking?.pair ? `已定位 ${ranking.order.length} / ${ranking.total} 张 · 选择更好的照片`
-      : ranking?.total ? `排位完成 · 第 1 至 ${ranking.total} 名` : "";
+    status = ranking?.pair ? `${ranking.total} 张 · 比较进度 ${ranking.comparisons} / 最多 ${ranking.worst_case} 次 · 选择更好的照片`
+      : ranking?.total ? `排位完成 · 共 ${ranking.total} 张${view.catalog.settings.rank_unique ? "（相同文件只排一次）" : ""}` : "";
     empty = view.rankingError ? "无法读取场景排位。"
       : ranking?.total === 0 ? "本场景没有可排位的照片。" : "正在读取排位…";
   } else {
@@ -355,6 +363,8 @@ function renderFilmstrip() {
 }
 
 function renderSelection() {
+  byId("rate").disabled = !view.active || view.saving;
+  byId("rate").value = view.active ? starsFor(view.photos.get(view.active)) : 0;
   const shown = displayedIds();
   const ranking = view.mode === "rank" ? view.ranking : null;
   const ranks = new Map(ranking && !ranking.pair ? ranking.order.map((id, index) => [id, index + 1]) : []);
@@ -363,7 +373,8 @@ function renderSelection() {
     pane.figure.classList.toggle("is-active", pane.id === view.active);
     pane.figure.dataset.decision = decisionFor(pane.id);
     pane.stage.setAttribute("aria-pressed", String(pane.id === view.active));
-    pane.figure.querySelector(".decision-tag").textContent = decisionText(decisionFor(pane.id));
+    const stars = starsFor(view.photos.get(pane.id));
+    pane.figure.querySelector(".decision-tag").textContent = (stars ? stars + "★ · " : "") + decisionText(decisionFor(pane.id));
   }
   for (const tile of byId("filmstrip").children) {
     const id = tile.dataset.photo;
@@ -382,7 +393,7 @@ function renderSelection() {
     tile.querySelector(".decision-tag").textContent = decisionText(decision);
     const label = tile.querySelector(".rank-tag");
     label.hidden = !rank;
-    label.textContent = rank ? `第 ${rank} 名` : "";
+    label.textContent = rank ? `#${rank}` + (ranking.total > 1 ? ` · ${Math.round(100*(ranking.total-rank)/(ranking.total-1))} 分` : "") : "";
   }
   for (const status of Object.keys(decisions)) {
     const button = byId(status);
@@ -568,7 +579,7 @@ async function save(decision) {
   try {
     const response = await fetch(`api/decision/${id}`, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: headers(),
       body: JSON.stringify({ decision }),
     });
     if (response.status === 409) throw new Error("照片已变更或无法访问，请重新扫描。");
@@ -634,7 +645,7 @@ async function submitRanking(side) {
   try {
     const response = await fetch(`api/ranking/${scene.id}`, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: headers(),
       body: JSON.stringify(change),
     });
     if (response.status === 412) {
@@ -670,10 +681,21 @@ function setStatus(message, error = false) {
 function updateExportLink() {
   const format = byId("export-format").value;
   const status = byId("export-filter").value;
-  byId("export-link").href = `api/export/${format}${status === "all" ? "" : `?decision=${status}`}`;
+  const params = new URLSearchParams();
+  if (status !== "all") params.set("decision", status);
+  if (byId("export-top").value) params.set("top", byId("export-top").value);
+  if (view.library) {
+    params.set("q", byId("library-query").value.trim());
+    params.set("min_stars", byId("library-stars").value);
+    const copies = byId("library-copies").value;
+    if (copies !== "all") params.set(copies, "true");
+  }
+  byId("export-summary").textContent = view.library ? "沿用图库的搜索词、星级和副本条件。" : "范围覆盖整份图库。";
+  byId("export-link").href = `api/export/${format}?${params}`;
 }
 
 function wireControls() {
+  wireLibrary();
   const observer = new ResizeObserver(positionImages);
   for (const pane of panes) wireStage(pane, observer);
   document.addEventListener("scroll", scheduleLoupe, { capture: true, passive: true });
@@ -728,13 +750,15 @@ function wireControls() {
   });
   byId("export-format").addEventListener("change", updateExportLink);
   byId("export-filter").addEventListener("change", updateExportLink);
+  byId("export-top").addEventListener("change", updateExportLink);
   byId("export-button").addEventListener("click", () => {
+    byId("export-filter").value = view.library ? byId("library-status").value : "all";
     updateExportLink();
     byId("export-dialog").showModal();
   });
   byId("issues-button").addEventListener("click", () => byId("issues-dialog").showModal());
   document.addEventListener("keydown", (event) => {
-    if (!view.scene || event.ctrlKey || event.altKey || event.metaKey || event.isComposing
+    if (view.library || !view.scene || event.ctrlKey || event.altKey || event.metaKey || event.isComposing
       || event.target.closest("input, select, textarea, [contenteditable], dialog")) return;
     const key = event.key;
     const marking = { "1": "keep", "2": "reject", "0": "pending" };
@@ -776,6 +800,17 @@ async function start() {
     view.photos = new Map(data.catalog.photos.map((photo) => [photo.id, photo]));
     view.decisions = new Map(Object.entries(data.decisions));
     view.originals = new Set(data.originals);
+    view.ratings = data.ratings;
+    view.chooser = data.chooser;
+    byId("setup-link").hidden = !data.chooser;
+    byId("records").textContent = "记录目录  " + data.records;
+    for (const photo of view.photos.values()) {
+      const key = photo.content_blake3;
+      view.copies.set(key, (view.copies.get(key) ?? 0) + 1);
+    }
+    for (const group of data.catalog.groups) {
+      for (const member of group.members) view.groups.set(member.photo_id, group);
+    }
     document.title = `${data.catalog.plan} · Photo Manager`;
     byId("plan-name").textContent = data.catalog.plan;
     const issues = data.catalog.issues;
@@ -794,6 +829,7 @@ async function start() {
     }
     byId("loading").hidden = true;
     byId("workspace").hidden = false;
+    byId("sections").hidden = false;
     byId("export-button").hidden = false;
     byId("review-progress").hidden = false;
     byId("shortcuts").hidden = false;
@@ -803,9 +839,165 @@ async function start() {
     if (!data.catalog.groups.some((group) => group.members.length > 1)) view.scope = "all";
     updateProgress();
     updateFilter(true);
+    switchSection(data.chooser);
   } catch (error) {
     byId("loading").textContent = error.message;
   }
 }
 
 start();
+
+function switchSection(library) {
+  view.library = library;
+  byId("library-tab").setAttribute("aria-pressed", String(library));
+  byId("review-tab").setAttribute("aria-pressed", String(!library));
+  byId("library").hidden = !library;
+  byId("workspace").hidden = library;
+  byId("shortcuts").hidden = library;
+  if (library) renderLibrary();
+  else positionImages();
+}
+
+function inspectPhoto(id) {
+  switchSection(false);
+  view.scope = "all";
+  view.mode = "queue";
+  byId("search").value = "";
+  byId("filter").value = "all";
+  updateFilter(true);
+  selectScene(view.groups.get(id));
+  selectPhoto(id, true);
+}
+
+async function saveStars(photo, stars) {
+  if (view.saving) return;
+  view.saving = true;
+  renderSelection();
+  try {
+    const result = await fetch("api/stars/" + photo.id, {
+      method: "PUT", headers: headers(), body: JSON.stringify({stars}),
+    });
+    if (!result.ok) throw new Error("保存评分失败，请检查原片或更新索引。");
+    view.ratings[photo.content_blake3] = stars;
+    setStatus("已保存星级");
+    if (view.library) renderLibrary();
+  } catch (error) {
+    if (view.library) byId("library-count").textContent = error.message;
+    else setStatus(error.message, true);
+  } finally {
+    view.saving = false;
+    renderSelection();
+  }
+}
+
+function renderLibrary() {
+  const q = byId("library-query").value.trim().toLowerCase();
+  const status = byId("library-status").value;
+  const min = Number(byId("library-stars").value);
+  const policy = byId("library-copies").value;
+  const sort = byId("library-order").value;
+  const seen = new Set();
+  const date = p => p.metadata.captured_at?.value ?? "";
+  const photos = view.catalog.photos.filter(photo => {
+    if (starsFor(photo) < min || (status !== "all" && decisionFor(photo.id) !== status)) return false;
+    if (q && ![photo.path, photo.metadata.camera, date(photo)].some(s => s?.toLowerCase().includes(q))) return false;
+    if (policy === "duplicates" && view.copies.get(photo.content_blake3) < 2) return false;
+    if (policy === "unique" && seen.has(photo.content_blake3)) return false;
+    seen.add(photo.content_blake3);
+    return true;
+  });
+  if (sort === "rating") photos.sort((a, b) => starsFor(b) - starsFor(a));
+  if (sort === "date") photos.sort((a, b) => date(b).localeCompare(date(a)));
+  const files = view.photos.size;
+  byId("library-info").textContent = number.format(view.copies.size) + " 张不同照片  ·  " +
+    number.format(files - view.copies.size) + " 份重复副本  ·  上次扫描 " +
+    new Date(view.catalog.scanned_at).toLocaleString("zh-CN");
+  byId("library-count").textContent = photos.length ? "符合条件的照片  " + number.format(photos.length) : "没有匹配的照片，请调整筛选条件。";
+  const grid = document.createDocumentFragment();
+  for (const photo of photos.slice(0, view.limit)) {
+    const card = create("article", "photo-card");
+    const open = create("button", "open-photo");
+    open.title = photo.path;
+    open.append(thumbnail(photo.id), create("strong", "", basename(photo.path)));
+    open.addEventListener("click", () => inspectPhoto(photo.id));
+    const count = view.copies.get(photo.content_blake3);
+    const details = [date(photo).slice(0,10), decisionText(decisionFor(photo.id)), count > 1 ? count + " 份" : ""];
+    const stars = create("div", "stars");
+    const rating = starsFor(photo);
+    for (let i = 1; i <= 5; i++) {
+      const star = create("button", i <= rating ? "lit" : "", "★");
+      star.title = rating === i ? "清除评分" : i + " 星";
+      star.setAttribute("aria-label", photo.path + " · " + star.title);
+      star.addEventListener("click", () => saveStars(photo, rating === i ? 0 : i));
+      stars.append(star);
+    }
+    card.append(open, create("small", "", details.filter(Boolean).join(" · ")), stars);
+    grid.append(card);
+  }
+  byId("grid").replaceChildren(grid);
+  byId("more-photos").hidden = photos.length <= view.limit;
+}
+
+async function previewDuplicates() {
+  const status = byId("cleanup-status");
+  status.textContent = "正在核对索引…";
+  byId("duplicate-list").replaceChildren();
+  byId("duplicate-summary").textContent = "";
+  byId("restore").hidden = byId("quarantine").hidden = true;
+  byId("duplicates-dialog").showModal();
+  try {
+    const r = await fetch("api/duplicates", { headers: headers() });
+    if (!r.ok) throw new Error("无法读取清单，请重新打开图库。");
+    const data = view.cleanup = await r.json();
+    const n = data.duplicates.length;
+    byId("duplicate-summary").textContent = "整份图库共 " + n + " 份副本，约 " +
+      (data.recoverable_bytes / (1024 * 1024)).toFixed(2) + " MiB。";
+    const list = document.createDocumentFragment();
+    for (const row of data.duplicates) {
+      const item = create("li");
+      item.append(create("strong", "", "保留  " + row.keep), create("p", "", "隔离  " + row.duplicate));
+      list.append(item);
+    }
+    byId("duplicate-list").replaceChildren(list);
+    byId("restore").hidden = !data.has_trash || !view.chooser;
+    byId("quarantine").hidden = !n || !view.chooser || !!view.catalog.settings.model;
+    status.textContent = view.chooser ? "" : "命令行审阅模式仅预览清单。";
+  } catch (error) { status.textContent = error.message; }
+}
+
+async function cleanup(restore) {
+  if (!confirm(restore ? "恢复此图库中已隔离的全部文件？" :
+    "确认把上方整份清单的 " + view.cleanup.duplicates.length + " 份副本移动到隔离区？请先确认有备份。")) return;
+  const status = byId("cleanup-status");
+  status.textContent = "正在重新校验文件并更新索引，请保持连接…";
+  byId("restore").hidden = byId("quarantine").hidden = true;
+  try {
+    const result = await fetch("api/duplicates", {
+      method:"POST", headers:headers(), body:JSON.stringify({restore, token:view.cleanup.token}),
+    });
+    if (!result.ok) throw new Error((await result.json()).error);
+    location.reload();
+  } catch (error) {
+    status.textContent = "操作中断，可能已处理部分文件，请更新索引后核对。 " + error.message;
+  }
+}
+
+function wireLibrary() {
+  byId("library-tab").addEventListener("click", () => switchSection(true));
+  byId("review-tab").addEventListener("click", () => switchSection(false));
+  byId("duplicates-button").addEventListener("click", previewDuplicates);
+  byId("restore").addEventListener("click", () => cleanup(true));
+  byId("quarantine").addEventListener("click", () => cleanup(false));
+  byId("more-photos").addEventListener("click", () => { view.limit += pageSize; renderLibrary(); });
+  for (const el of document.querySelectorAll(".library-filters input, .library-filters select")) {
+    el.addEventListener("input", () => { view.limit = pageSize; renderLibrary(); });
+  }
+  byId("rate").addEventListener("change", e => {
+    if (view.active) saveStars(view.photos.get(view.active), Number(e.target.value));
+  });
+  byId("quit").addEventListener("click", async () => {
+    if (view.saving) return;
+    await fetch("api/quit", {method:"POST"});
+    document.body.replaceChildren(create("p", "empty", "Photo Manager 已退出，可以关闭此页面。"));
+  });
+}

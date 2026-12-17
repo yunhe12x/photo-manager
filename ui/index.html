@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Photo Manager</title>
+  <link rel="icon" href="icon.svg">
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
@@ -19,12 +20,43 @@
       <progress id="progress" value="0" max="1"></progress>
     </div>
     <div class="top-actions">
+      <div id="sections" class="segmented" hidden>
+        <button id="library-tab" type="button">图库</button>
+        <button id="review-tab" type="button">场景筛选</button>
+      </div>
+      <a id="setup-link" class="button" hidden href="setup">打开 / 更新</a>
       <button id="issues-button" type="button" hidden></button>
       <button id="export-button" type="button" hidden>导出记录</button>
+      <button id="quit" type="button">退出</button>
     </div>
   </header>
   <main>
     <p id="loading" class="empty" role="status">正在打开拍摄目录…</p>
+    <section class="library" id="library" hidden>
+      <div class="library-heading">
+        <div><h1>照片库</h1><p id="library-info"></p></div>
+        <button id="duplicates-button">管理重复文件</button>
+      </div>
+      <div class="library-filters">
+        <input id="library-query" type="search" placeholder="搜索文件夹、文件名、相机、日期" aria-label="搜索图库">
+        <select id="library-status" aria-label="筛选状态">
+          <option value="all">全部状态</option><option value="pending">待定</option><option value="keep">保留</option><option value="reject">淘汰</option>
+        </select>
+        <select id="library-stars" aria-label="最低星级">
+          <option value="0">全部星级</option><option value="5">五星</option><option value="4">四星及以上</option><option value="3">三星及以上</option><option value="2">二星及以上</option><option value="1">已评分</option>
+        </select>
+        <select id="library-copies" aria-label="副本范围">
+          <option value="unique">相同内容只看一张</option><option value="all">所有文件</option><option value="duplicates">存在副本的文件</option>
+        </select>
+        <select id="library-order" aria-label="排序">
+          <option value="date">最近拍摄</option><option value="rating">高分优先</option><option value="path">按路径</option>
+        </select>
+      </div>
+      <p role="status" id="library-count"></p>
+      <div id="grid" class="photo-grid"></div>
+      <button id="more-photos" hidden>显示更多照片</button>
+      <p id="records"></p>
+    </section>
     <div id="workspace" class="workspace" hidden>
       <aside class="sidebar" aria-label="场景列表">
         <div class="sidebar-heading"><h2>场景</h2><span id="scene-count"></span></div>
@@ -79,7 +111,7 @@
             <div id="review-mode" class="segmented" role="group" aria-label="筛选模式">
               <button type="button" data-mode="queue" aria-pressed="true">队列</button>
               <button type="button" data-mode="stack" aria-pressed="false">栈</button>
-              <button type="button" data-mode="rank" aria-pressed="false">场景排位</button>
+              <button type="button" data-mode="rank" aria-pressed="false">擂台排位</button>
             </div>
             <div id="workflow-status" role="status"></div>
           </div>
@@ -99,6 +131,10 @@
               <button id="rank-undo" type="button"><kbd>0</kbd> 撤销上一步</button>
             </div>
             <div class="review-actions">
+              <select id="rate" aria-label="给当前照片评分" title="按内容保存星级">
+                <option value="0">未评分</option><option value="1">★</option><option value="2">★★</option>
+                <option value="3">★★★</option><option value="4">★★★★</option><option value="5">★★★★★</option>
+              </select>
               <button id="pin" type="button">设为左侧</button>
               <button id="review-back" type="button" hidden>返回待筛</button>
               <button id="rank-retry" type="button" hidden>重新读取排位</button>
@@ -128,10 +164,25 @@
   <dialog id="export-dialog">
     <form method="dialog" class="modal">
       <h2>导出筛选记录</h2>
-      <label>格式<select id="export-format"><option value="csv">CSV</option><option value="json">JSON</option></select></label>
+      <label>格式<select id="export-format"><option value="csv">CSV</option><option value="json">JSON</option><option value="paths">相对路径 TXT</option></select></label>
       <label>范围<select id="export-filter"><option value="all">全部照片</option><option value="keep">保留</option><option value="reject">淘汰</option><option value="pending">待定</option></select></label>
+      <p id="export-summary"></p>
+      <label>名次<select id="export-top"><option value="">不限名次</option><option value="1">各场景第 1 名</option><option value="3">各场景前 3 名</option></select></label>
       <div class="modal-actions"><button>关闭</button><a id="export-link" class="button keep-button" href="api/export/csv">下载</a></div>
     </form>
+  </dialog>
+  <dialog id="duplicates-dialog">
+    <div class="modal issue-modal">
+      <h2>完全相同的文件</h2>
+      <p id="duplicate-summary"></p>
+      <ul id="duplicate-list"></ul>
+      <p>仅处理整份文件内容一致的副本。优先留下标为保留的文件，其次选目录较浅、路径排序靠前的一份。隔离移动到原片根目录下的 .photo-manager-quarantine，仍占用空间。</p>
+      <p id="cleanup-status" role="status"></p>
+      <form method="dialog" class="modal-actions">
+        <button>关闭</button><button id="restore" type="button" hidden>恢复全部隔离文件</button>
+        <button id="quarantine" class="keep-button" type="button" hidden>隔离清单中的副本</button>
+      </form>
+    </div>
   </dialog>
   <dialog id="issues-dialog">
     <div class="modal issue-modal">
